@@ -1,32 +1,20 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::db::Database;
 use crate::resp::{HandlerError, RespHandler};
 
 mod commands;
+mod db;
 mod resp;
 
-enum Value {
-    String(Vec<u8>),
-    List(VecDeque<Vec<u8>>),
-}
-
-struct Entry {
-    value: Value,
-    expires_at: Option<Instant>,
-}
-
-type Store = Arc<Mutex<HashMap<Vec<u8>, Entry>>>;
+type Store = Arc<Mutex<Database>>;
 
 #[tokio::main]
 async fn main() {
     let listener = TcpListener::bind("127.0.0.1:6379").await.unwrap();
-    let store: Store = Arc::new(Mutex::new(HashMap::new()));
+    let store: Store = Arc::new(Mutex::new(Database::new()));
 
     loop {
         let (socket, _) = listener.accept().await.unwrap();

@@ -1,13 +1,11 @@
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+use crate::db::{DatabaseError, ListEnd};
 use crate::resp::RespValue;
 
-use super::{Entry, Store, Value};
+use crate::Store;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum CommandError {
@@ -48,6 +46,15 @@ impl CommandError {
     }
 }
 
+impl From<DatabaseError> for CommandError {
+    fn from(error: DatabaseError) -> Self {
+        match error {
+            DatabaseError::WrongType => Self::WrongType,
+            DatabaseError::ListLengthOutOfRange => Self::ListLengthOutOfRange,
+        }
+    }
+}
+
 type CommandArgs = std::vec::IntoIter<RespValue>;
 
 pub(super) fn command_reply(
@@ -66,9 +73,11 @@ pub(super) fn command_reply(
     let reply = match command.as_slice() {
         command if command.eq_ignore_ascii_case(b"LPOP") => lpop(args, store)?,
         command if command.eq_ignore_ascii_case(b"LLEN") => llen(args, store)?,
-        command if command.eq_ignore_ascii_case(b"LPUSH") => lpush(args, store)?,
+        command if command.eq_ignore_ascii_case(b"LPUSH") => {
+            push_list(args, store, ListEnd::Front)?
+        }
         command if command.eq_ignore_ascii_case(b"LRANGE") => lrange(args, store)?,
-        command if command.eq_ignore_ascii_case(b"RPUSH") => rpush(args, store)?,
+        command if command.eq_ignore_ascii_case(b"RPUSH") => push_list(args, store, ListEnd::Back)?,
         command if command.eq_ignore_ascii_case(b"SET") => set(args, store)?,
         command if command.eq_ignore_ascii_case(b"GET") => get(args, store)?,
         command if command.eq_ignore_ascii_case(b"ECHO") => echo(args)?,
@@ -98,45 +107,20 @@ fn lpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError>
         _ => return Err(CommandError::WrongNumberOfArguments),
     };
 
-    let mut store = store.lock().unwrap();
-    match store.get_mut(&key) {
-        Some(entry) => {
-            if let Value::List(list) = &mut entry.value {
-                let Some(count) = count else {
-                    let return_value = match list.pop_front() {
-                        Some(value) => RespValue::BulkString(value),
-                        None => RespValue::NullBulkString,
-                    };
+    let Some(mut items) = store.lock().unwrap().pop_front(&key, count.unwrap_or(1))? else {
+        return Ok(RespValue::NullBulkString);
+    };
 
-                    if list.is_empty() {
-                        store.remove(&key);
-                    };
-
-                    return Ok(return_value);
-                };
-
-                if list.is_empty() || count == 0 {
-                    Ok(RespValue::Array(Vec::new()))
-                } else {
-                    let count = count.min(list.len());
-
-                    let mut response = Vec::new();
-                    for _ in 0..count {
-                        response.push(RespValue::BulkString(list.pop_front().unwrap()));
-                    }
-
-                    if list.is_empty() {
-                        store.remove(&key);
-                    };
-
-                    Ok(RespValue::Array(response))
-                }
-            } else {
-                Err(CommandError::WrongType)
-            }
+    let reply = if count.is_some() {
+        RespValue::Array(items.into_iter().map(RespValue::BulkString).collect())
+    } else {
+        match items.pop() {
+            Some(item) => RespValue::BulkString(item),
+            None => RespValue::NullBulkString,
         }
-        None => Ok(RespValue::NullBulkString),
-    }
+    };
+
+    Ok(reply)
 }
 
 fn llen(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
@@ -144,59 +128,30 @@ fn llen(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError>
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    let store = store.lock().unwrap();
-    match store.get(&key) {
-        Some(entry) => match &entry.value {
-            Value::List(list) => Ok(RespValue::Integer(list.len() as i64)),
-            _ => Err(CommandError::WrongType),
-        },
-        None => Ok(RespValue::Integer(0)),
-    }
+    let len = store.lock().unwrap().list_len(&key)?;
+    Ok(RespValue::Integer(len as i64))
 }
 
-fn lpush(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
-    let (Some(RespValue::BulkString(key)), Some(RespValue::BulkString(value))) =
-        (args.next(), args.next())
-    else {
+fn push_list(
+    mut args: CommandArgs,
+    store: &Store,
+    end: ListEnd,
+) -> Result<RespValue, CommandError> {
+    let Some(RespValue::BulkString(key)) = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    let mut store = store.lock().unwrap();
-    match store.get_mut(&key) {
-        Some(entry) => {
-            if let Value::List(list) = &mut entry.value {
-                list.push_front(value);
-
-                while let Some(RespValue::BulkString(value)) = args.next() {
-                    list.push_front(value);
-                }
-
-                Ok(RespValue::Integer(list.len() as i64))
-            } else {
-                Err(CommandError::WrongType)
-            }
-        }
-        None => {
-            let mut list = VecDeque::new();
-            list.push_front(value);
-
-            while let Some(RespValue::BulkString(value)) = args.next() {
-                list.push_front(value);
-            }
-
-            let len = list.len();
-
-            store.insert(
-                key,
-                Entry {
-                    value: Value::List(list),
-                    expires_at: None,
-                },
-            );
-
-            Ok(RespValue::Integer(len as i64))
-        }
+    let mut items = Vec::new();
+    while let Some(RespValue::BulkString(value)) = args.next() {
+        items.push(value);
     }
+
+    if items.is_empty() {
+        return Err(CommandError::WrongNumberOfArguments);
+    }
+
+    let len = store.lock().unwrap().push_list(key, items, end)?;
+    Ok(RespValue::Integer(len as i64))
 }
 
 fn lrange(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
@@ -215,93 +170,14 @@ fn lrange(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandErro
         return Err(CommandError::InvalidUtf8);
     };
 
-    let (Ok(mut start), Ok(mut stop)) = (start_str.parse::<isize>(), stop_str.parse::<isize>())
-    else {
+    let (Ok(start), Ok(stop)) = (start_str.parse::<isize>(), stop_str.parse::<isize>()) else {
         return Err(CommandError::InvalidInteger);
     };
 
-    let store = store.lock().unwrap();
-    match store.get(&list_key) {
-        Some(entry) => {
-            if let Value::List(list) = &entry.value {
-                let len =
-                    isize::try_from(list.len()).map_err(|_| CommandError::ListLengthOutOfRange)?;
-
-                if list.is_empty() {
-                    Ok(RespValue::Array(Vec::new()))
-                } else {
-                    if start < 0 {
-                        start = (len + start).max(0);
-                    }
-                    stop = if stop < 0 { len + stop } else { stop };
-
-                    if start >= len || stop < 0 || start > stop {
-                        Ok(RespValue::Array(Vec::new()))
-                    } else {
-                        stop = stop.min(len - 1);
-                        let count = (stop - start + 1) as usize;
-
-                        let items = list
-                            .iter()
-                            .skip(start as usize)
-                            .take(count)
-                            .cloned()
-                            .map(RespValue::BulkString)
-                            .collect();
-                        Ok(RespValue::Array(items))
-                    }
-                }
-            } else {
-                Err(CommandError::WrongType)
-            }
-        }
-        None => Ok(RespValue::Array(Vec::new())),
-    }
-}
-
-fn rpush(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
-    let (Some(RespValue::BulkString(key)), Some(RespValue::BulkString(value))) =
-        (args.next(), args.next())
-    else {
-        return Err(CommandError::WrongNumberOfArguments);
-    };
-
-    let mut store = store.lock().unwrap();
-    match store.get_mut(&key) {
-        Some(entry) => {
-            if let Value::List(list) = &mut entry.value {
-                list.push_back(value);
-
-                while let Some(RespValue::BulkString(value)) = args.next() {
-                    list.push_back(value);
-                }
-
-                Ok(RespValue::Integer(list.len() as i64))
-            } else {
-                Err(CommandError::WrongType)
-            }
-        }
-        None => {
-            let mut list = VecDeque::new();
-            list.push_back(value);
-
-            while let Some(RespValue::BulkString(value)) = args.next() {
-                list.push_back(value);
-            }
-
-            let len = list.len();
-
-            store.insert(
-                key,
-                Entry {
-                    value: Value::List(list),
-                    expires_at: None,
-                },
-            );
-
-            Ok(RespValue::Integer(len as i64))
-        }
-    }
+    let items = store.lock().unwrap().list_range(&list_key, start, stop)?;
+    Ok(RespValue::Array(
+        items.into_iter().map(RespValue::BulkString).collect(),
+    ))
 }
 
 fn set(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
@@ -339,13 +215,7 @@ fn set(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> 
         }
     };
 
-    store.lock().unwrap().insert(
-        key,
-        Entry {
-            value: Value::String(value),
-            expires_at,
-        },
-    );
+    store.lock().unwrap().set_string(key, value, expires_at);
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
@@ -355,25 +225,11 @@ fn get(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> 
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    let mut store = store.lock().unwrap();
-    match store.get(&key) {
-        Some(entry)
-            if entry
-                .expires_at
-                .is_some_and(|expiry| Instant::now() >= expiry) =>
-        {
-            store.remove(&key);
-            Ok(RespValue::NullBulkString)
-        }
-        Some(entry) => {
-            if let Value::String(value) = &entry.value {
-                Ok(RespValue::BulkString(value.clone()))
-            } else {
-                Err(CommandError::WrongType)
-            }
-        }
-        None => Ok(RespValue::NullBulkString),
-    }
+    let value = store.lock().unwrap().get_string(&key)?;
+    Ok(match value {
+        Some(bytes) => RespValue::BulkString(bytes),
+        None => RespValue::NullBulkString,
+    })
 }
 
 fn echo(mut args: CommandArgs) -> Result<RespValue, CommandError> {
@@ -439,12 +295,10 @@ mod tests {
     #[test]
     fn get_returns_null_for_missing_and_expired_keys() {
         let store = Store::default();
-        store.lock().unwrap().insert(
+        store.lock().unwrap().set_string(
             b"expired".to_vec(),
-            Entry {
-                value: Value::String(b"old".to_vec()),
-                expires_at: Some(Instant::now()),
-            },
+            b"old".to_vec(),
+            Some(Instant::now()),
         );
 
         for key in [b"missing", b"expired"] {
@@ -454,6 +308,24 @@ mod tests {
             );
         }
         assert!(store.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lpush_creates_a_list_at_an_expired_string_key() {
+        let store = Store::default();
+        store
+            .lock()
+            .unwrap()
+            .set_string(b"key".to_vec(), b"old".to_vec(), Some(Instant::now()));
+
+        assert_eq!(
+            run(&store, &[b"LPUSH", b"key", b"item"]).unwrap(),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            run(&store, &[b"LRANGE", b"key", b"0", b"-1"]).unwrap(),
+            RespValue::Array(vec![bulk(b"item")])
+        );
     }
 
     #[test]
@@ -481,12 +353,22 @@ mod tests {
             RespValue::Integer(4)
         );
         assert_eq!(
+            run(&store, &[b"RPUSH", b"list", b"e"]).unwrap(),
+            RespValue::Integer(5)
+        );
+        assert_eq!(
             run(&store, &[b"LLEN", b"list"]).unwrap(),
-            RespValue::Integer(4)
+            RespValue::Integer(5)
         );
         assert_eq!(
             run(&store, &[b"LRANGE", b"list", b"0", b"-1"]).unwrap(),
-            RespValue::Array(vec![bulk(b"a"), bulk(b"b"), bulk(b"c"), bulk(b"d")])
+            RespValue::Array(vec![
+                bulk(b"a"),
+                bulk(b"b"),
+                bulk(b"c"),
+                bulk(b"d"),
+                bulk(b"e")
+            ])
         );
     }
 
