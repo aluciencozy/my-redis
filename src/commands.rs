@@ -57,12 +57,9 @@ impl From<DatabaseError> for CommandError {
 
 type CommandArgs = std::vec::IntoIter<RespValue>;
 
-pub(super) fn command_reply(
-    request: RespValue,
-    store: &Store,
-) -> Result<Option<RespValue>, CommandError> {
+pub(super) fn command_reply(request: RespValue, store: &Store) -> Result<RespValue, CommandError> {
     let RespValue::Array(items) = request else {
-        return Ok(None);
+        return Err(CommandError::UnsupportedCommand);
     };
 
     let mut args = items.into_iter();
@@ -85,7 +82,7 @@ pub(super) fn command_reply(
         _ => return Err(CommandError::UnsupportedCommand),
     };
 
-    Ok(Some(reply))
+    Ok(reply)
 }
 
 fn lpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
@@ -262,7 +259,7 @@ mod tests {
 
     fn run(store: &Store, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
         let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
-        command_reply(request, store).map(|reply| reply.expect("expected a command reply"))
+        command_reply(request, store)
     }
 
     #[test]
