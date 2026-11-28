@@ -108,7 +108,11 @@ fn lpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError>
     };
 
     let Some(mut items) = store.lock().unwrap().pop_front(&key, count.unwrap_or(1))? else {
-        return Ok(RespValue::NullBulkString);
+        return if count.is_some() {
+            Ok(RespValue::NullArray)
+        } else {
+            Ok(RespValue::NullBulkString)
+        };
     };
 
     let reply = if count.is_some() {
