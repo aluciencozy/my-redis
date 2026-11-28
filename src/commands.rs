@@ -143,7 +143,10 @@ fn push_list(
     };
 
     let mut items = Vec::new();
-    while let Some(RespValue::BulkString(value)) = args.next() {
+    for arg in args {
+        let RespValue::BulkString(value) = arg else {
+            return Err(CommandError::WrongNumberOfArguments);
+        };
         items.push(value);
     }
 
