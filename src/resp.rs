@@ -229,6 +229,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn encode_negative_integer() {
+        assert_eq!(RespValue::Integer(-42).encode(), b":-42\r\n");
+    }
+
+    #[test]
+    fn encode_nested_array_preserves_binary_bulk_string() {
+        let value = RespValue::Array(vec![
+            RespValue::SimpleString(b"OK".to_vec()),
+            RespValue::Array(vec![RespValue::BulkString(b"\xff\r\n".to_vec())]),
+        ]);
+
+        assert_eq!(value.encode(), b"*2\r\n+OK\r\n*1\r\n$3\r\n\xff\r\n\r\n");
+    }
+
+    #[test]
+    fn encode_distinguishes_empty_values_from_null_values() {
+        assert_eq!(RespValue::Array(Vec::new()).encode(), b"*0\r\n");
+        assert_eq!(RespValue::NullArray.encode(), b"*-1\r\n");
+        assert_eq!(RespValue::BulkString(Vec::new()).encode(), b"$0\r\n\r\n");
+        assert_eq!(RespValue::NullBulkString.encode(), b"$-1\r\n");
+    }
+
+    #[test]
     fn parse_normal_bulk_string() {
         let input = b"$3\r\nhey\r\n";
 
