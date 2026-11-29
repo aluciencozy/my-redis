@@ -358,6 +358,95 @@ mod tests {
         command_reply(request, store).await
     }
 
+    async fn assert_waiting(reply: impl std::future::Future) {
+        // Give BLPOP a chance to register its waiter before another command runs.
+        tokio::select! {
+            biased;
+            _ = reply => panic!("BLPOP returned before an item was available"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn blpop_rejects_negative_and_nonfinite_timeouts() {
+        let store = Store::default();
+
+        for seconds in [b"-1".as_slice(), b"NaN", b"inf"] {
+            assert_eq!(
+                run(&store, &[b"BLPOP", b"jobs", seconds]).await,
+                Err(CommandError::InvalidTimeout)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blpop_with_zero_timeout_waits_for_a_push() {
+        let store = Store::default();
+        let reply = run(&store, &[b"BLPOP", b"jobs", b"0"]);
+        tokio::pin!(reply);
+
+        assert_waiting(reply.as_mut()).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_waiting(reply.as_mut()).await;
+
+        run(&store, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), reply)
+                .await
+                .unwrap()
+                .unwrap(),
+            RespValue::Array(vec![bulk(b"jobs"), bulk(b"work")])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blpop_times_out_after_half_a_second_and_leaves_later_push_available() {
+        let store = Store::default();
+        let start = tokio::time::Instant::now();
+
+        assert_eq!(
+            timeout(
+                Duration::from_millis(600),
+                run(&store, &[b"BLPOP", b"jobs", b"0.5"])
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            RespValue::NullArray
+        );
+        assert!(start.elapsed() >= Duration::from_millis(500));
+
+        run(&store, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
+        assert_eq!(
+            run(&store, &[b"LPOP", b"jobs"]).await.unwrap(),
+            bulk(b"work")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blpop_delivers_to_next_waiter_after_first_times_out() {
+        let store = Store::default();
+        let first = run(&store, &[b"BLPOP", b"jobs", b"0.1"]);
+        let second = run(&store, &[b"BLPOP", b"jobs", b"2"]);
+        tokio::pin!(first, second);
+
+        assert_waiting(first.as_mut()).await;
+        assert_waiting(second.as_mut()).await;
+        assert_eq!(
+            timeout(Duration::from_secs(1), first)
+                .await
+                .unwrap()
+                .unwrap(),
+            RespValue::NullArray
+        );
+
+        run(&store, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
+        assert_eq!(
+            second.await.unwrap(),
+            RespValue::Array(vec![bulk(b"jobs"), bulk(b"work")])
+        );
+    }
+
     #[tokio::test]
     async fn ping_accepts_mixed_case_and_returns_pong() {
         let store = Store::default();
