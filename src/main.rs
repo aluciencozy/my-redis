@@ -32,7 +32,7 @@ async fn handle_connection(stream: TcpStream, store: Store) -> Result<(), Handle
     let mut handler = RespHandler::new(stream);
 
     while let Some(request) = handler.read_value().await? {
-        let reply = match commands::command_reply(request, &store) {
+        let reply = match commands::command_reply(request, &store).await {
             Ok(reply) => reply,
             Err(error) => error.into_reply(),
         };

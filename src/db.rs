@@ -4,6 +4,7 @@ use std::{
 };
 
 use thiserror::Error;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum DatabaseError {
@@ -29,15 +30,60 @@ struct Entry {
     expires_at: Option<Instant>,
 }
 
+impl Entry {
+    fn as_list_mut(&mut self) -> Option<&mut VecDeque<Vec<u8>>> {
+        match &mut self.value {
+            Value::List(list) => Some(list),
+            _ => None,
+        }
+    }
+}
+
+type Waiters = HashMap<Vec<u8>, VecDeque<oneshot::Sender<Vec<u8>>>>;
+
 #[derive(Default)]
 pub(crate) struct Database {
     entries: HashMap<Vec<u8>, Entry>,
+    waiters: Waiters,
 }
 
 impl Database {
     pub(crate) fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
+        Self::default()
+    }
+
+    pub(super) fn register_waiter(&mut self, key: Vec<u8>, sender: oneshot::Sender<Vec<u8>>) {
+        self.waiters.entry(key).or_default().push_back(sender);
+    }
+
+    fn serve_waiters(&mut self, key: &[u8]) {
+        let Some(list) = self.entries.get_mut(key).and_then(Entry::as_list_mut) else {
+            return;
+        };
+        let Some(queue) = self.waiters.get_mut(key) else {
+            return;
+        };
+
+        // While there are both items and waiting clients:
+        while !list.is_empty() && !queue.is_empty() {
+            // Calling unwrap is safe in this instance
+            // We now both vectors contain an item and we are holding the mutex
+            let client = queue.pop_front().unwrap();
+            let item = list.pop_front().unwrap();
+
+            // Send the item through the sender and push it back if sending fails
+            if let Err(item) = client.send(item) {
+                list.push_front(item);
+            }
+        }
+
+        // Remove either vector if they are empty
+        if list.is_empty() {
+            self.entries.remove(key);
+        }
+
+        if queue.is_empty() {
+            self.waiters.remove(key);
         }
     }
 
@@ -145,7 +191,7 @@ impl Database {
     ) -> Result<usize, DatabaseError> {
         self.remove_if_expired(&key);
 
-        let entry = self.entries.entry(key).or_insert_with(|| Entry {
+        let entry = self.entries.entry(key.clone()).or_insert_with(|| Entry {
             value: Value::List(VecDeque::new()),
             expires_at: None,
         });
@@ -161,7 +207,11 @@ impl Database {
             }
         }
 
-        Ok(list.len())
+        let len = list.len();
+
+        self.serve_waiters(&key);
+
+        Ok(len)
     }
 
     #[cfg(test)]

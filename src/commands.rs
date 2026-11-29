@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use tokio::sync::oneshot;
 
 use crate::db::{DatabaseError, ListEnd};
 use crate::resp::RespValue;
@@ -29,6 +30,9 @@ pub(super) enum CommandError {
 
     #[error("list length out of range")]
     ListLengthOutOfRange,
+
+    #[error("blocking response channel closed")]
+    ChannelClosed,
 }
 
 impl CommandError {
@@ -41,6 +45,7 @@ impl CommandError {
             Self::InvalidInteger => b"ERR invalid integer",
             Self::InvalidExpireTime => b"ERR invalid expire time in 'set' command",
             Self::ListLengthOutOfRange => b"ERR list length out of range",
+            Self::ChannelClosed => b"ERR blocking response channel closed",
         };
         RespValue::Error(message.to_vec())
     }
@@ -57,7 +62,10 @@ impl From<DatabaseError> for CommandError {
 
 type CommandArgs = std::vec::IntoIter<RespValue>;
 
-pub(super) fn command_reply(request: RespValue, store: &Store) -> Result<RespValue, CommandError> {
+pub(super) async fn command_reply(
+    request: RespValue,
+    store: &Store,
+) -> Result<RespValue, CommandError> {
     let RespValue::Array(items) = request else {
         return Err(CommandError::UnsupportedCommand);
     };
@@ -68,6 +76,7 @@ pub(super) fn command_reply(request: RespValue, store: &Store) -> Result<RespVal
     };
 
     let reply = match command.as_slice() {
+        command if command.eq_ignore_ascii_case(b"BLPOP") => blpop(args, store).await?,
         command if command.eq_ignore_ascii_case(b"LPOP") => lpop(args, store)?,
         command if command.eq_ignore_ascii_case(b"LLEN") => llen(args, store)?,
         command if command.eq_ignore_ascii_case(b"LPUSH") => {
@@ -83,6 +92,59 @@ pub(super) fn command_reply(request: RespValue, store: &Store) -> Result<RespVal
     };
 
     Ok(reply)
+}
+
+async fn blpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
+    let Some(RespValue::BulkString(key)) = args.next() else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    // for now assume seconds = 0 every single time, which means wait indefinitely
+    let _seconds = match (args.next(), args.next()) {
+        (None, None) => None,
+        (Some(RespValue::BulkString(seconds)), None) => {
+            let Ok(seconds_text) = std::str::from_utf8(&seconds) else {
+                return Err(CommandError::InvalidUtf8);
+            };
+            let Ok(seconds) = seconds_text.parse::<usize>() else {
+                return Err(CommandError::InvalidInteger);
+            };
+            Some(seconds)
+        }
+        _ => return Err(CommandError::WrongNumberOfArguments),
+    };
+
+    let receiver = {
+        // Grab mutex guard
+        let mut db = store.lock().unwrap();
+
+        // Attempt immediate retrieval
+        if let Some(mut items) = db.pop_front(&key, 1)?
+            && let Some(item) = items.pop()
+        {
+            return Ok(RespValue::Array(vec![
+                RespValue::BulkString(key),
+                RespValue::BulkString(item),
+            ]));
+        }
+
+        // No items available. Register a waiting client
+        let (tx, rx) = oneshot::channel();
+
+        db.register_waiter(key.clone(), tx);
+
+        rx
+    };
+    // Mutex guard dropped
+
+    // Wait until another client pushes an item
+    // If there is an error the sender has been dropped so the channel will be closed
+    let item = receiver.await.map_err(|_| CommandError::ChannelClosed)?;
+
+    Ok(RespValue::Array(vec![
+        RespValue::BulkString(key),
+        RespValue::BulkString(item),
+    ]))
 }
 
 fn lpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
@@ -154,7 +216,8 @@ fn push_list(
         return Err(CommandError::WrongNumberOfArguments);
     }
 
-    let len = store.lock().unwrap().push_list(key, items, end)?;
+    let len = store.lock().unwrap().push_list(key.clone(), items, end)?;
+
     Ok(RespValue::Integer(len as i64))
 }
 
@@ -260,44 +323,47 @@ mod tests {
         RespValue::BulkString(bytes.to_vec())
     }
 
-    fn run(store: &Store, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
+    async fn run(store: &Store, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
         let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
-        command_reply(request, store)
+        command_reply(request, store).await
     }
 
-    #[test]
-    fn ping_accepts_mixed_case_and_returns_pong() {
+    #[tokio::test]
+    async fn ping_accepts_mixed_case_and_returns_pong() {
         let store = Store::default();
 
         assert_eq!(
-            run(&store, &[b"PiNg"]).unwrap(),
+            run(&store, &[b"PiNg"]).await.unwrap(),
             RespValue::SimpleString(b"PONG".to_vec())
         );
     }
 
-    #[test]
-    fn echo_preserves_binary_bytes() {
+    #[tokio::test]
+    async fn echo_preserves_binary_bytes() {
         let store = Store::default();
 
         assert_eq!(
-            run(&store, &[b"ECHO", b"\xff\r\n"]).unwrap(),
+            run(&store, &[b"ECHO", b"\xff\r\n"]).await.unwrap(),
             bulk(b"\xff\r\n")
         );
     }
 
-    #[test]
-    fn set_stores_bytes_that_get_returns() {
+    #[tokio::test]
+    async fn set_stores_bytes_that_get_returns() {
         let store = Store::default();
 
         assert_eq!(
-            run(&store, &[b"SET", b"key", b"\xff\0"]).unwrap(),
+            run(&store, &[b"SET", b"key", b"\xff\0"]).await.unwrap(),
             RespValue::SimpleString(b"OK".to_vec())
         );
-        assert_eq!(run(&store, &[b"GET", b"key"]).unwrap(), bulk(b"\xff\0"));
+        assert_eq!(
+            run(&store, &[b"GET", b"key"]).await.unwrap(),
+            bulk(b"\xff\0")
+        );
     }
 
-    #[test]
-    fn get_returns_null_for_missing_and_expired_keys() {
+    #[tokio::test]
+    async fn get_returns_null_for_missing_and_expired_keys() {
         let store = Store::default();
         store.lock().unwrap().set_string(
             b"expired".to_vec(),
@@ -307,15 +373,15 @@ mod tests {
 
         for key in [b"missing", b"expired"] {
             assert_eq!(
-                run(&store, &[b"GET", key]).unwrap(),
+                run(&store, &[b"GET", key]).await.unwrap(),
                 RespValue::NullBulkString
             );
         }
         assert!(store.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn lpush_creates_a_list_at_an_expired_string_key() {
+    #[tokio::test]
+    async fn lpush_creates_a_list_at_an_expired_string_key() {
         let store = Store::default();
         store
             .lock()
@@ -323,49 +389,53 @@ mod tests {
             .set_string(b"key".to_vec(), b"old".to_vec(), Some(Instant::now()));
 
         assert_eq!(
-            run(&store, &[b"LPUSH", b"key", b"item"]).unwrap(),
+            run(&store, &[b"LPUSH", b"key", b"item"]).await.unwrap(),
             RespValue::Integer(1)
         );
         assert_eq!(
-            run(&store, &[b"LRANGE", b"key", b"0", b"-1"]).unwrap(),
+            run(&store, &[b"LRANGE", b"key", b"0", b"-1"])
+                .await
+                .unwrap(),
             RespValue::Array(vec![bulk(b"item")])
         );
     }
 
-    #[test]
-    fn set_with_zero_expiry_preserves_existing_value() {
+    #[tokio::test]
+    async fn set_with_zero_expiry_preserves_existing_value() {
         let store = Store::default();
-        run(&store, &[b"SET", b"key", b"old"]).unwrap();
+        run(&store, &[b"SET", b"key", b"old"]).await.unwrap();
 
         assert_eq!(
-            run(&store, &[b"SET", b"key", b"new", b"PX", b"0"]),
+            run(&store, &[b"SET", b"key", b"new", b"PX", b"0"]).await,
             Err(CommandError::InvalidExpireTime)
         );
-        assert_eq!(run(&store, &[b"GET", b"key"]).unwrap(), bulk(b"old"));
+        assert_eq!(run(&store, &[b"GET", b"key"]).await.unwrap(), bulk(b"old"));
     }
 
-    #[test]
-    fn lpush_prepends_and_rpush_appends_items_in_order() {
+    #[tokio::test]
+    async fn lpush_prepends_and_rpush_appends_items_in_order() {
         let store = Store::default();
 
         assert_eq!(
-            run(&store, &[b"RPUSH", b"list", b"c", b"d"]).unwrap(),
+            run(&store, &[b"RPUSH", b"list", b"c", b"d"]).await.unwrap(),
             RespValue::Integer(2)
         );
         assert_eq!(
-            run(&store, &[b"LPUSH", b"list", b"b", b"a"]).unwrap(),
+            run(&store, &[b"LPUSH", b"list", b"b", b"a"]).await.unwrap(),
             RespValue::Integer(4)
         );
         assert_eq!(
-            run(&store, &[b"RPUSH", b"list", b"e"]).unwrap(),
+            run(&store, &[b"RPUSH", b"list", b"e"]).await.unwrap(),
             RespValue::Integer(5)
         );
         assert_eq!(
-            run(&store, &[b"LLEN", b"list"]).unwrap(),
+            run(&store, &[b"LLEN", b"list"]).await.unwrap(),
             RespValue::Integer(5)
         );
         assert_eq!(
-            run(&store, &[b"LRANGE", b"list", b"0", b"-1"]).unwrap(),
+            run(&store, &[b"LRANGE", b"list", b"0", b"-1"])
+                .await
+                .unwrap(),
             RespValue::Array(vec![
                 bulk(b"a"),
                 bulk(b"b"),
@@ -376,78 +446,86 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lrange_uses_inclusive_negative_indices() {
+    #[tokio::test]
+    async fn lrange_uses_inclusive_negative_indices() {
         let store = Store::default();
-        run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"]).unwrap();
+        run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"])
+            .await
+            .unwrap();
 
         assert_eq!(
-            run(&store, &[b"LRANGE", b"list", b"-3", b"-2"]).unwrap(),
+            run(&store, &[b"LRANGE", b"list", b"-3", b"-2"])
+                .await
+                .unwrap(),
             RespValue::Array(vec![bulk(b"b"), bulk(b"c")])
         );
     }
 
-    #[test]
-    fn lrange_rejects_extra_arguments() {
+    #[tokio::test]
+    async fn lrange_rejects_extra_arguments() {
         let store = Store::default();
-        run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"]).unwrap();
+        run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"])
+            .await
+            .unwrap();
 
         assert_eq!(
-            run(&store, &[b"LRANGE", b"list", b"-3", b"-2", b"0"]),
+            run(&store, &[b"LRANGE", b"list", b"-3", b"-2", b"0"]).await,
             Err(CommandError::WrongNumberOfArguments),
         );
     }
 
-    #[test]
-    fn lpop_with_count_returns_an_array_then_single_pop_removes_last_item() {
+    #[tokio::test]
+    async fn lpop_with_count_returns_an_array_then_single_pop_removes_last_item() {
         let store = Store::default();
-        run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c"]).unwrap();
+        run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c"])
+            .await
+            .unwrap();
 
         assert_eq!(
-            run(&store, &[b"LPOP", b"list", b"2"]).unwrap(),
+            run(&store, &[b"LPOP", b"list", b"2"]).await.unwrap(),
             RespValue::Array(vec![bulk(b"a"), bulk(b"b")])
         );
-        assert_eq!(run(&store, &[b"LPOP", b"list"]).unwrap(), bulk(b"c"));
+        assert_eq!(run(&store, &[b"LPOP", b"list"]).await.unwrap(), bulk(b"c"));
         assert_eq!(
-            run(&store, &[b"LPOP", b"list"]).unwrap(),
+            run(&store, &[b"LPOP", b"list"]).await.unwrap(),
             RespValue::NullBulkString
         );
         assert!(store.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn lpop_rejects_a_noninteger_count_without_removing_items() {
+    #[tokio::test]
+    async fn lpop_rejects_a_noninteger_count_without_removing_items() {
         let store = Store::default();
-        run(&store, &[b"RPUSH", b"list", b"a"]).unwrap();
+        run(&store, &[b"RPUSH", b"list", b"a"]).await.unwrap();
 
         assert_eq!(
-            run(&store, &[b"LPOP", b"list", b"nope"]),
+            run(&store, &[b"LPOP", b"list", b"nope"]).await,
             Err(CommandError::InvalidInteger)
         );
-        assert_eq!(run(&store, &[b"LPOP", b"list"]).unwrap(), bulk(b"a"));
+        assert_eq!(run(&store, &[b"LPOP", b"list"]).await.unwrap(), bulk(b"a"));
     }
 
-    #[test]
-    fn lpush_returns_wrong_type_for_a_string_key() {
+    #[tokio::test]
+    async fn lpush_returns_wrong_type_for_a_string_key() {
         let store = Store::default();
-        run(&store, &[b"SET", b"key", b"value"]).unwrap();
+        run(&store, &[b"SET", b"key", b"value"]).await.unwrap();
 
         assert_eq!(
-            run(&store, &[b"LPUSH", b"key", b"item"]),
+            run(&store, &[b"LPUSH", b"key", b"item"]).await,
             Err(CommandError::WrongType)
         );
     }
 
-    #[test]
-    fn dispatcher_distinguishes_unknown_commands_from_extra_arguments() {
+    #[tokio::test]
+    async fn dispatcher_distinguishes_unknown_commands_from_extra_arguments() {
         let store = Store::default();
 
         assert_eq!(
-            run(&store, &[b"UNKNOWN"]),
+            run(&store, &[b"UNKNOWN"]).await,
             Err(CommandError::UnsupportedCommand)
         );
         assert_eq!(
-            run(&store, &[b"PING", b"extra"]),
+            run(&store, &[b"PING", b"extra"]).await,
             Err(CommandError::WrongNumberOfArguments)
         );
     }
