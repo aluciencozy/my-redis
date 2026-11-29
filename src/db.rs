@@ -87,6 +87,16 @@ impl Database {
         }
     }
 
+    pub(crate) fn prune_closed_waiters(&mut self, key: &[u8]) {
+        if let Some(queue) = self.waiters.get_mut(key) {
+            queue.retain(|sender| !sender.is_closed());
+
+            if queue.is_empty() {
+                self.waiters.remove(key);
+            }
+        }
+    }
+
     fn get(&mut self, key: &[u8]) -> Option<&Entry> {
         self.remove_if_expired(key);
         self.entries.get(key)

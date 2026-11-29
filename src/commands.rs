@@ -124,7 +124,7 @@ async fn blpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, Comman
         _ => return Err(CommandError::WrongNumberOfArguments),
     };
 
-    let receiver = {
+    let mut receiver = {
         // Grab mutex guard
         let mut db = store.lock().unwrap();
 
@@ -151,10 +151,22 @@ async fn blpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, Comman
     // The first error results from the duration timing out, we return a null array
     // The second error results from the channel being closed, we return an error
     let item = match duration {
-        Some(duration) => match timeout(duration, receiver).await {
+        Some(duration) => match timeout(duration, &mut receiver).await {
             Ok(Ok(item)) => item,
             Ok(Err(_)) => return Err(CommandError::ChannelClosed),
-            Err(_) => return Ok(RespValue::NullArray),
+            Err(_) => {
+                // Synchronize cancellation with delivery to prevent losing
+                // an item sent concurrently with the timeout.
+                let mut db = store.lock().unwrap();
+
+                receiver.close();
+                db.prune_closed_waiters(&key);
+
+                match receiver.try_recv() {
+                    Ok(item) => item,
+                    Err(_) => return Ok(RespValue::NullArray),
+                }
+            }
         },
         None => receiver.await.map_err(|_| CommandError::ChannelClosed)?,
     };
