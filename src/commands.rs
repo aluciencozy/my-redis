@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 use crate::db::{DatabaseError, ListEnd};
 use crate::resp::RespValue;
@@ -33,6 +34,9 @@ pub(super) enum CommandError {
 
     #[error("blocking response channel closed")]
     ChannelClosed,
+
+    #[error("invalid timeout given")]
+    InvalidTimeout,
 }
 
 impl CommandError {
@@ -46,6 +50,7 @@ impl CommandError {
             Self::InvalidExpireTime => b"ERR invalid expire time in 'set' command",
             Self::ListLengthOutOfRange => b"ERR list length out of range",
             Self::ChannelClosed => b"ERR blocking response channel closed",
+            Self::InvalidTimeout => b"ERR invalid timeout given",
         };
         RespValue::Error(message.to_vec())
     }
@@ -99,17 +104,22 @@ async fn blpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, Comman
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    // for now assume seconds = 0 every single time, which means wait indefinitely
-    let _seconds = match (args.next(), args.next()) {
-        (None, None) => None,
+    // Parse the seconds sent by the client and convert it to a duration
+    let duration = match (args.next(), args.next()) {
         (Some(RespValue::BulkString(seconds)), None) => {
-            let Ok(seconds_text) = std::str::from_utf8(&seconds) else {
-                return Err(CommandError::InvalidUtf8);
-            };
-            let Ok(seconds) = seconds_text.parse::<usize>() else {
-                return Err(CommandError::InvalidInteger);
-            };
-            Some(seconds)
+            let seconds = std::str::from_utf8(&seconds)
+                .map_err(|_| CommandError::InvalidUtf8)?
+                .parse::<f64>()
+                .map_err(|_| CommandError::InvalidTimeout)?;
+
+            if seconds == 0.0 {
+                None
+            } else {
+                Some(
+                    Duration::try_from_secs_f64(seconds)
+                        .map_err(|_| CommandError::InvalidTimeout)?,
+                )
+            }
         }
         _ => return Err(CommandError::WrongNumberOfArguments),
     };
@@ -138,8 +148,16 @@ async fn blpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, Comman
     // Mutex guard dropped
 
     // Wait until another client pushes an item
-    // If there is an error the sender has been dropped so the channel will be closed
-    let item = receiver.await.map_err(|_| CommandError::ChannelClosed)?;
+    // The first error results from the duration timing out, we return a null array
+    // The second error results from the channel being closed, we return an error
+    let item = match duration {
+        Some(duration) => match timeout(duration, receiver).await {
+            Ok(Ok(item)) => item,
+            Ok(Err(_)) => return Err(CommandError::ChannelClosed),
+            Err(_) => return Ok(RespValue::NullArray),
+        },
+        None => receiver.await.map_err(|_| CommandError::ChannelClosed)?,
+    };
 
     Ok(RespValue::Array(vec![
         RespValue::BulkString(key),
