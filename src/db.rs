@@ -107,6 +107,29 @@ impl Database {
         self.entries.get_mut(key)
     }
 
+    pub(super) fn incr(&mut self, key: &[u8]) -> Result<i64, DatabaseError> {
+        match self.get_mut(key) {
+            Some(entry) => match &entry.value {
+                Value::String(value) => {
+                    // placeholder error variants for now
+                    let num = std::str::from_utf8(value)
+                        .map_err(|_| DatabaseError::WrongType)?
+                        .parse::<i64>()
+                        .map_err(|_| DatabaseError::WrongType)?
+                        .checked_add(1)
+                        .ok_or(DatabaseError::WrongType)?;
+
+                    entry.value = Value::String(num.to_string().into_bytes());
+
+                    Ok(num)
+                }
+                _ => Err(DatabaseError::WrongType),
+            },
+            // that means we default to 0 here implementation todo
+            _ => todo!(),
+        }
+    }
+
     pub(super) fn set_string(&mut self, key: Vec<u8>, value: Vec<u8>, expires_at: Option<Instant>) {
         self.entries.insert(
             key,

@@ -81,6 +81,7 @@ pub(super) async fn command_reply(
     };
 
     let reply = match command.as_slice() {
+        command if command.eq_ignore_ascii_case(b"INCR") => incr(args, store)?,
         command if command.eq_ignore_ascii_case(b"BLPOP") => blpop(args, store).await?,
         command if command.eq_ignore_ascii_case(b"LPOP") => lpop(args, store)?,
         command if command.eq_ignore_ascii_case(b"LLEN") => llen(args, store)?,
@@ -97,6 +98,16 @@ pub(super) async fn command_reply(
     };
 
     Ok(reply)
+}
+
+fn incr(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
+    let (Some(RespValue::BulkString(key)), None) = (args.next(), args.next()) else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    let value = store.lock().unwrap().incr(&key)?;
+
+    Ok(RespValue::Integer(value))
 }
 
 async fn blpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
