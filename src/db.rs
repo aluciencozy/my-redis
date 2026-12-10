@@ -125,8 +125,12 @@ impl Database {
                 }
                 _ => Err(DatabaseError::WrongType),
             },
-            // that means we default to 0 here implementation todo
-            _ => todo!(),
+            // If no entry exists for this key insert 1
+            _ => {
+                self.set_string(key.to_vec(), "1".to_string().into_bytes(), None);
+
+                Ok(1)
+            }
         }
     }
 
