@@ -13,6 +13,12 @@ pub(super) enum DatabaseError {
 
     #[error("list length out of range")]
     ListLengthOutOfRange,
+
+    #[error("invalid UTF-8")]
+    InvalidUtf8,
+
+    #[error("invalid integer")]
+    InvalidInteger,
 }
 
 enum Value {
@@ -111,13 +117,12 @@ impl Database {
         match self.get_mut(key) {
             Some(entry) => match &entry.value {
                 Value::String(value) => {
-                    // placeholder error variants for now
                     let num = std::str::from_utf8(value)
-                        .map_err(|_| DatabaseError::WrongType)?
+                        .map_err(|_| DatabaseError::InvalidUtf8)?
                         .parse::<i64>()
-                        .map_err(|_| DatabaseError::WrongType)?
+                        .map_err(|_| DatabaseError::InvalidInteger)?
                         .checked_add(1)
-                        .ok_or(DatabaseError::WrongType)?;
+                        .ok_or(DatabaseError::InvalidInteger)?;
 
                     entry.value = Value::String(num.to_string().into_bytes());
 

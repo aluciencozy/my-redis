@@ -46,7 +46,7 @@ impl CommandError {
             Self::UnsupportedCommand => b"ERR unsupported command",
             Self::WrongType => b"WRONGTYPE Operation against a key holding the wrong kind of value",
             Self::InvalidUtf8 => b"ERR invalid UTF-8",
-            Self::InvalidInteger => b"ERR invalid integer",
+            Self::InvalidInteger => b"ERR value is not an integer or out of range",
             Self::InvalidExpireTime => b"ERR invalid expire time in 'set' command",
             Self::ListLengthOutOfRange => b"ERR list length out of range",
             Self::ChannelClosed => b"ERR blocking response channel closed",
@@ -61,6 +61,8 @@ impl From<DatabaseError> for CommandError {
         match error {
             DatabaseError::WrongType => Self::WrongType,
             DatabaseError::ListLengthOutOfRange => Self::ListLengthOutOfRange,
+            DatabaseError::InvalidUtf8 => Self::InvalidUtf8,
+            DatabaseError::InvalidInteger => Self::InvalidInteger,
         }
     }
 }
