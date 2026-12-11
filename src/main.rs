@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
@@ -30,12 +31,14 @@ async fn main() {
 
 async fn handle_connection(stream: TcpStream, store: Store) -> Result<(), HandlerError> {
     let mut handler = RespHandler::new(stream);
+    let mut transaction_request_queue: Option<VecDeque<_>> = None;
 
     while let Some(request) = handler.read_value().await? {
-        let reply = match commands::command_reply(request, &store).await {
-            Ok(reply) => reply,
-            Err(error) => error.into_reply(),
-        };
+        let reply =
+            match commands::command_reply(request, &store, &mut transaction_request_queue).await {
+                Ok(reply) => reply,
+                Err(error) => error.into_reply(),
+            };
 
         handler.write_reply(&reply.encode()).await?
     }

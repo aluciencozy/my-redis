@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -80,6 +81,7 @@ type CommandArgs = std::vec::IntoIter<RespValue>;
 pub(super) async fn command_reply(
     request: RespValue,
     store: &Store,
+    transaction_request_queue: &mut Option<VecDeque<RespValue>>,
 ) -> Result<RespValue, CommandError> {
     let RespValue::Array(items) = request else {
         return Err(CommandError::UnsupportedCommand);
@@ -91,8 +93,12 @@ pub(super) async fn command_reply(
     };
 
     let reply = match command.as_slice() {
-        command if command.eq_ignore_ascii_case(b"EXEC") => exec(args, store)?,
-        command if command.eq_ignore_ascii_case(b"MULTI") => multi(args, store)?,
+        command if command.eq_ignore_ascii_case(b"EXEC") => {
+            exec(args, store, transaction_request_queue)?
+        }
+        command if command.eq_ignore_ascii_case(b"MULTI") => {
+            multi(args, store, transaction_request_queue)?
+        }
         command if command.eq_ignore_ascii_case(b"INCR") => incr(args, store)?,
         command if command.eq_ignore_ascii_case(b"BLPOP") => blpop(args, store).await?,
         command if command.eq_ignore_ascii_case(b"LPOP") => lpop(args, store)?,
@@ -112,18 +118,33 @@ pub(super) async fn command_reply(
     Ok(reply)
 }
 
-fn exec(mut args: CommandArgs, _store: &Store) -> Result<RespValue, CommandError> {
+fn exec(
+    mut args: CommandArgs,
+    _store: &Store,
+    transaction_request_queue: &mut Option<VecDeque<RespValue>>,
+) -> Result<RespValue, CommandError> {
     let None = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    Err(CommandError::ExecWithoutMulti)
+    let Some(_queue) = transaction_request_queue else {
+        return Err(CommandError::ExecWithoutMulti);
+    };
+
+    *transaction_request_queue = None;
+    Ok(RespValue::Array(Vec::new()))
 }
 
-fn multi(mut args: CommandArgs, _store: &Store) -> Result<RespValue, CommandError> {
+fn multi(
+    mut args: CommandArgs,
+    _store: &Store,
+    transaction_request_queue: &mut Option<VecDeque<RespValue>>,
+) -> Result<RespValue, CommandError> {
     let None = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
     };
+
+    *transaction_request_queue = Some(VecDeque::new());
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
