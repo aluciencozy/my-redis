@@ -14,8 +14,8 @@ pub(super) enum DatabaseError {
     #[error("list length out of range")]
     ListLengthOutOfRange,
 
-    #[error("invalid UTF-8")]
-    InvalidUtf8,
+    #[error("integer overflow")]
+    IntegerOverflow,
 
     #[error("invalid integer")]
     InvalidInteger,
@@ -118,11 +118,11 @@ impl Database {
             Some(entry) => match &entry.value {
                 Value::String(value) => {
                     let num = std::str::from_utf8(value)
-                        .map_err(|_| DatabaseError::InvalidUtf8)?
+                        .map_err(|_| DatabaseError::InvalidInteger)?
                         .parse::<i64>()
                         .map_err(|_| DatabaseError::InvalidInteger)?
                         .checked_add(1)
-                        .ok_or(DatabaseError::InvalidInteger)?;
+                        .ok_or(DatabaseError::IntegerOverflow)?;
 
                     entry.value = Value::String(num.to_string().into_bytes());
 

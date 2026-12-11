@@ -37,6 +37,9 @@ pub(super) enum CommandError {
 
     #[error("invalid timeout given")]
     InvalidTimeout,
+
+    #[error("integer overflow")]
+    IntegerOverflow,
 }
 
 impl CommandError {
@@ -51,6 +54,7 @@ impl CommandError {
             Self::ListLengthOutOfRange => b"ERR list length out of range",
             Self::ChannelClosed => b"ERR blocking response channel closed",
             Self::InvalidTimeout => b"ERR invalid timeout given",
+            Self::IntegerOverflow => b"ERR increment or decrement would overflow",
         };
         RespValue::Error(message.to_vec())
     }
@@ -61,8 +65,8 @@ impl From<DatabaseError> for CommandError {
         match error {
             DatabaseError::WrongType => Self::WrongType,
             DatabaseError::ListLengthOutOfRange => Self::ListLengthOutOfRange,
-            DatabaseError::InvalidUtf8 => Self::InvalidUtf8,
             DatabaseError::InvalidInteger => Self::InvalidInteger,
+            DatabaseError::IntegerOverflow => Self::IntegerOverflow,
         }
     }
 }
