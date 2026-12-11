@@ -273,3 +273,19 @@ impl Database {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn incr_preserves_the_existing_expiration_deadline() {
+        let mut db = Database::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        db.set_string(b"key".to_vec(), b"5".to_vec(), Some(deadline));
+
+        assert_eq!(db.incr(b"key"), Ok(6));
+        assert_eq!(db.get(b"key").unwrap().expires_at, Some(deadline));
+    }
+}

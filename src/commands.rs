@@ -375,6 +375,94 @@ mod tests {
         command_reply(request, store).await
     }
 
+    #[tokio::test]
+    async fn incr_creates_a_missing_key_with_value_one() {
+        let store = Store::default();
+
+        assert_eq!(
+            run(&store, &[b"INCR", b"key"]).await,
+            Ok(RespValue::Integer(1))
+        );
+        assert_eq!(run(&store, &[b"GET", b"key"]).await, Ok(bulk(b"1")));
+    }
+
+    #[tokio::test]
+    async fn incr_updates_positive_and_negative_integers() {
+        let store = Store::default();
+
+        for (initial, expected) in [("5", 6), ("-5", -4)] {
+            run(&store, &[b"SET", b"key", initial.as_bytes()])
+                .await
+                .unwrap();
+
+            assert_eq!(
+                run(&store, &[b"INCR", b"key"]).await,
+                Ok(RespValue::Integer(expected))
+            );
+            assert_eq!(
+                run(&store, &[b"GET", b"key"]).await,
+                Ok(bulk(expected.to_string().as_bytes()))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn incr_rejects_a_nonnumeric_value_without_changing_it() {
+        let store = Store::default();
+        run(&store, &[b"SET", b"key", b"hello"]).await.unwrap();
+
+        assert_eq!(
+            run(&store, &[b"INCR", b"key"]).await,
+            Err(CommandError::InvalidInteger)
+        );
+        assert_eq!(run(&store, &[b"GET", b"key"]).await, Ok(bulk(b"hello")));
+    }
+
+    #[tokio::test]
+    async fn incr_rejects_overflow_without_changing_the_value() {
+        let store = Store::default();
+        let max = i64::MAX.to_string();
+        run(&store, &[b"SET", b"key", max.as_bytes()])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            run(&store, &[b"INCR", b"key"]).await,
+            Err(CommandError::IntegerOverflow)
+        );
+        assert_eq!(
+            run(&store, &[b"GET", b"key"]).await,
+            Ok(bulk(max.as_bytes()))
+        );
+    }
+
+    #[tokio::test]
+    async fn incr_returns_wrong_type_for_a_list() {
+        let store = Store::default();
+        run(&store, &[b"RPUSH", b"key", b"5"]).await.unwrap();
+
+        assert_eq!(
+            run(&store, &[b"INCR", b"key"]).await,
+            Err(CommandError::WrongType)
+        );
+        assert_eq!(run(&store, &[b"LPOP", b"key"]).await, Ok(bulk(b"5")));
+    }
+
+    #[tokio::test]
+    async fn incr_replaces_an_expired_key_with_value_one() {
+        let store = Store::default();
+        store
+            .lock()
+            .unwrap()
+            .set_string(b"key".to_vec(), b"5".to_vec(), Some(Instant::now()));
+
+        assert_eq!(
+            run(&store, &[b"INCR", b"key"]).await,
+            Ok(RespValue::Integer(1))
+        );
+        assert_eq!(run(&store, &[b"GET", b"key"]).await, Ok(bulk(b"1")));
+    }
+
     async fn assert_waiting(reply: impl std::future::Future) {
         // Give BLPOP a chance to register its waiter before another command runs.
         tokio::select! {
