@@ -128,10 +128,10 @@ impl Database {
 
                     Ok(num)
                 }
-                _ => Err(DatabaseError::WrongType),
+                Value::List(_) => Err(DatabaseError::WrongType),
             },
             // If no entry exists for this key insert 1
-            _ => {
+            None => {
                 self.set_string(key.to_vec(), "1".to_string().into_bytes(), None);
 
                 Ok(1)
