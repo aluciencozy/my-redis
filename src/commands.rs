@@ -87,6 +87,7 @@ pub(super) async fn command_reply(
     };
 
     let reply = match command.as_slice() {
+        command if command.eq_ignore_ascii_case(b"MULTI") => multi(args, store)?,
         command if command.eq_ignore_ascii_case(b"INCR") => incr(args, store)?,
         command if command.eq_ignore_ascii_case(b"BLPOP") => blpop(args, store).await?,
         command if command.eq_ignore_ascii_case(b"LPOP") => lpop(args, store)?,
@@ -104,6 +105,14 @@ pub(super) async fn command_reply(
     };
 
     Ok(reply)
+}
+
+fn multi(mut args: CommandArgs, _store: &Store) -> Result<RespValue, CommandError> {
+    let None = args.next() else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
 
 fn incr(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
