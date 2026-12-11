@@ -40,6 +40,9 @@ pub(super) enum CommandError {
 
     #[error("integer overflow")]
     IntegerOverflow,
+
+    #[error("exec without multi")]
+    ExecWithoutMulti,
 }
 
 impl CommandError {
@@ -55,6 +58,7 @@ impl CommandError {
             Self::ChannelClosed => b"ERR blocking response channel closed",
             Self::InvalidTimeout => b"ERR invalid timeout given",
             Self::IntegerOverflow => b"ERR increment or decrement would overflow",
+            Self::ExecWithoutMulti => b"ERR EXEC without MULTI",
         };
         RespValue::Error(message.to_vec())
     }
@@ -87,6 +91,7 @@ pub(super) async fn command_reply(
     };
 
     let reply = match command.as_slice() {
+        command if command.eq_ignore_ascii_case(b"EXEC") => exec(args, store)?,
         command if command.eq_ignore_ascii_case(b"MULTI") => multi(args, store)?,
         command if command.eq_ignore_ascii_case(b"INCR") => incr(args, store)?,
         command if command.eq_ignore_ascii_case(b"BLPOP") => blpop(args, store).await?,
@@ -105,6 +110,14 @@ pub(super) async fn command_reply(
     };
 
     Ok(reply)
+}
+
+fn exec(mut args: CommandArgs, _store: &Store) -> Result<RespValue, CommandError> {
+    let None = args.next() else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    Err(CommandError::ExecWithoutMulti)
 }
 
 fn multi(mut args: CommandArgs, _store: &Store) -> Result<RespValue, CommandError> {
