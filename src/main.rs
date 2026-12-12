@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
@@ -31,12 +32,16 @@ async fn main() {
 async fn handle_connection(stream: TcpStream, store: Store) -> Result<(), HandlerError> {
     let mut handler = RespHandler::new(stream);
     let mut transaction = None;
+    let mut watched_keys = HashSet::new();
 
     while let Some(request) = handler.read_value().await? {
-        let reply = match commands::command_reply(request, &store, &mut transaction).await {
-            Ok(reply) => reply,
-            Err(error) => error.into_reply(),
-        };
+        let reply =
+            match commands::command_reply(request, &store, &mut transaction, &mut watched_keys)
+                .await
+            {
+                Ok(reply) => reply,
+                Err(error) => error.into_reply(),
+            };
 
         handler.write_reply(&reply.encode()).await?
     }

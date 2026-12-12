@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -46,6 +47,9 @@ pub(super) enum CommandError {
 
     #[error("discard without multi")]
     DiscardWithoutMulti,
+
+    #[error("watch inside multi")]
+    WatchInsideMulti,
 }
 
 impl CommandError {
@@ -63,6 +67,7 @@ impl CommandError {
             Self::IntegerOverflow => b"ERR increment or decrement would overflow",
             Self::ExecWithoutMulti => b"ERR EXEC without MULTI",
             Self::DiscardWithoutMulti => b"ERR DISCARD without MULTI",
+            Self::WatchInsideMulti => b"ERR WATCH inside MULTI is not allowed",
         };
         RespValue::Error(message.to_vec())
     }
@@ -88,10 +93,13 @@ type CommandArgs = std::vec::IntoIter<RespValue>;
 
 type Transaction = Option<Vec<Command>>;
 
+type WatchedKeys = HashSet<Vec<u8>>;
+
 pub(super) async fn command_reply(
     request: RespValue,
     store: &Store,
     transaction: &mut Transaction,
+    watched_keys: &mut WatchedKeys,
 ) -> Result<RespValue, CommandError> {
     let command = parse_command(request)?;
 
@@ -105,6 +113,10 @@ pub(super) async fn command_reply(
 
     if command.name.eq_ignore_ascii_case(b"DISCARD") {
         return discard(command.args, transaction);
+    }
+
+    if command.name.eq_ignore_ascii_case(b"WATCH") {
+        return watch(command.args, transaction, watched_keys);
     }
 
     if let Some(queue) = transaction.as_mut() {
@@ -147,7 +159,6 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
     let Command { name, args } = command;
 
     match name.as_slice() {
-        c if c.eq_ignore_ascii_case(b"WATCH") => watch(args),
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
         c if c.eq_ignore_ascii_case(b"BLPOP") => blpop_nowait(args, db),
         c if c.eq_ignore_ascii_case(b"LPOP") => lpop(args, db),
@@ -163,10 +174,20 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
     }
 }
 
-fn watch(mut args: CommandArgs) -> Result<RespValue, CommandError> {
-    let (Some(RespValue::BulkString(_key)), None) = (args.next(), args.next()) else {
+fn watch(
+    mut args: CommandArgs,
+    transaction: &mut Transaction,
+    watched_keys: &mut WatchedKeys,
+) -> Result<RespValue, CommandError> {
+    let (Some(RespValue::BulkString(key)), None) = (args.next(), args.next()) else {
         return Err(CommandError::WrongNumberOfArguments);
     };
+
+    if transaction.is_some() {
+        return Err(CommandError::WatchInsideMulti);
+    };
+
+    watched_keys.insert(key);
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
@@ -522,7 +543,7 @@ mod tests {
         parts: &[&[u8]],
     ) -> Result<RespValue, CommandError> {
         let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
-        command_reply(request, store, transaction).await
+        command_reply(request, store, transaction, &mut HashSet::new()).await
     }
 
     async fn queue_transaction(store: &Store, commands: &[&[&[u8]]]) -> Transaction {
