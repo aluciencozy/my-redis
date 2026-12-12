@@ -96,7 +96,7 @@ pub(super) async fn command_reply(
     let command = parse_command(request)?;
 
     if command.name.eq_ignore_ascii_case(b"EXEC") {
-        return exec(command.args, store, transaction).await;
+        return exec(command.args, store, transaction);
     }
 
     if command.name.eq_ignore_ascii_case(b"MULTI") {
@@ -229,30 +229,29 @@ fn incr(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandEr
     Ok(RespValue::Integer(value))
 }
 
-fn blpop_nowait(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandError> {
-    let Some(RespValue::BulkString(key)) = args.next() else {
+fn parse_blpop_args(mut args: CommandArgs) -> Result<(Vec<u8>, Option<Duration>), CommandError> {
+    let (Some(RespValue::BulkString(key)), Some(RespValue::BulkString(seconds)), None) =
+        (args.next(), args.next(), args.next())
+    else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    // Parse the seconds sent by the client and convert it to a duration
-    let _duration = match (args.next(), args.next()) {
-        (Some(RespValue::BulkString(seconds)), None) => {
-            let seconds = std::str::from_utf8(&seconds)
-                .map_err(|_| CommandError::InvalidUtf8)?
-                .parse::<f64>()
-                .map_err(|_| CommandError::InvalidTimeout)?;
+    let seconds = std::str::from_utf8(&seconds)
+        .map_err(|_| CommandError::InvalidUtf8)?
+        .parse::<f64>()
+        .map_err(|_| CommandError::InvalidTimeout)?;
 
-            if seconds == 0.0 {
-                None
-            } else {
-                Some(
-                    Duration::try_from_secs_f64(seconds)
-                        .map_err(|_| CommandError::InvalidTimeout)?,
-                )
-            }
-        }
-        _ => return Err(CommandError::WrongNumberOfArguments),
+    let duration = if seconds == 0.0 {
+        None
+    } else {
+        Some(Duration::try_from_secs_f64(seconds).map_err(|_| CommandError::InvalidTimeout)?)
     };
+
+    Ok((key, duration))
+}
+
+fn blpop_nowait(args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandError> {
+    let (key, _) = parse_blpop_args(args)?;
 
     if let Some(mut items) = db.pop_front(&key, 1)?
         && let Some(item) = items.pop()
@@ -266,30 +265,8 @@ fn blpop_nowait(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, C
     Ok(RespValue::NullArray)
 }
 
-async fn blpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
-    let Some(RespValue::BulkString(key)) = args.next() else {
-        return Err(CommandError::WrongNumberOfArguments);
-    };
-
-    // Parse the seconds sent by the client and convert it to a duration
-    let duration = match (args.next(), args.next()) {
-        (Some(RespValue::BulkString(seconds)), None) => {
-            let seconds = std::str::from_utf8(&seconds)
-                .map_err(|_| CommandError::InvalidUtf8)?
-                .parse::<f64>()
-                .map_err(|_| CommandError::InvalidTimeout)?;
-
-            if seconds == 0.0 {
-                None
-            } else {
-                Some(
-                    Duration::try_from_secs_f64(seconds)
-                        .map_err(|_| CommandError::InvalidTimeout)?,
-                )
-            }
-        }
-        _ => return Err(CommandError::WrongNumberOfArguments),
-    };
+async fn blpop(args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
+    let (key, duration) = parse_blpop_args(args)?;
 
     let mut receiver = {
         // Grab mutex guard
