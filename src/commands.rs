@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -95,31 +97,54 @@ type Transaction = Option<Vec<Command>>;
 
 type WatchedKeys = HashSet<Vec<u8>>;
 
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(0);
+
+pub(super) struct ClientState {
+    id: u64,
+    transaction: Transaction,
+    watched_keys: WatchedKeys,
+    dirty: Arc<AtomicBool>,
+}
+
+impl ClientState {
+    pub(super) fn new() -> Self {
+        Self {
+            id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
+            transaction: None,
+            watched_keys: HashSet::new(),
+            dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 pub(super) async fn command_reply(
     request: RespValue,
     store: &Store,
-    transaction: &mut Transaction,
-    watched_keys: &mut WatchedKeys,
+    client: &mut ClientState,
 ) -> Result<RespValue, CommandError> {
     let command = parse_command(request)?;
 
     if command.name.eq_ignore_ascii_case(b"EXEC") {
-        return exec(command.args, store, transaction);
+        return exec(command.args, store, &mut client.transaction);
     }
 
     if command.name.eq_ignore_ascii_case(b"MULTI") {
-        return multi(command.args, transaction);
+        return multi(command.args, &mut client.transaction);
     }
 
     if command.name.eq_ignore_ascii_case(b"DISCARD") {
-        return discard(command.args, transaction);
+        return discard(command.args, &mut client.transaction);
     }
 
     if command.name.eq_ignore_ascii_case(b"WATCH") {
-        return watch(command.args, transaction, watched_keys);
+        return watch(
+            command.args,
+            &mut client.transaction,
+            &mut client.watched_keys,
+        );
     }
 
-    if let Some(queue) = transaction.as_mut() {
+    if let Some(queue) = client.transaction.as_mut() {
         queue.push(command);
 
         return Ok(RespValue::SimpleString(b"QUEUED".to_vec()));
@@ -534,47 +559,47 @@ mod tests {
     }
 
     async fn run(store: &Store, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
-        run_with_transaction(store, &mut None, parts).await
+        run_with_client(store, &mut ClientState::new(), parts).await
     }
 
-    async fn run_with_transaction(
+    async fn run_with_client(
         store: &Store,
-        transaction: &mut Transaction,
+        client: &mut ClientState,
         parts: &[&[u8]],
     ) -> Result<RespValue, CommandError> {
         let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
-        command_reply(request, store, transaction, &mut HashSet::new()).await
+        command_reply(request, store, client).await
     }
 
-    async fn queue_transaction(store: &Store, commands: &[&[&[u8]]]) -> Transaction {
-        let mut transaction = None;
-        run_with_transaction(store, &mut transaction, &[b"MULTI"])
+    async fn queue_transaction(store: &Store, commands: &[&[&[u8]]]) -> ClientState {
+        let mut client = ClientState::new();
+        run_with_client(store, &mut client, &[b"MULTI"])
             .await
             .unwrap();
         for command in commands {
             assert_eq!(
-                run_with_transaction(store, &mut transaction, command).await,
+                run_with_client(store, &mut client, command).await,
                 Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
             );
         }
-        transaction
+        client
     }
 
     #[tokio::test]
     async fn exec_runs_queued_commands_in_order() {
         let store = Store::default();
-        let mut transaction = None;
+        let mut client = ClientState::new();
 
         assert_eq!(
-            run_with_transaction(&store, &mut transaction, &[b"MULTI"]).await,
+            run_with_client(&store, &mut client, &[b"MULTI"]).await,
             Ok(RespValue::SimpleString(b"OK".to_vec()))
         );
         assert_eq!(
-            run_with_transaction(&store, &mut transaction, &[b"SET", b"key", b"5"]).await,
+            run_with_client(&store, &mut client, &[b"SET", b"key", b"5"]).await,
             Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
         );
         assert_eq!(
-            run_with_transaction(&store, &mut transaction, &[b"INCR", b"key"]).await,
+            run_with_client(&store, &mut client, &[b"INCR", b"key"]).await,
             Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
         );
         assert_eq!(
@@ -583,14 +608,14 @@ mod tests {
         );
 
         assert_eq!(
-            run_with_transaction(&store, &mut transaction, &[b"EXEC"]).await,
+            run_with_client(&store, &mut client, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![
                 RespValue::SimpleString(b"OK".to_vec()),
                 RespValue::Integer(6),
             ]))
         );
         assert_eq!(
-            run_with_transaction(&store, &mut transaction, &[b"GET", b"key"]).await,
+            run_with_client(&store, &mut client, &[b"GET", b"key"]).await,
             Ok(bulk(b"6"))
         );
     }
@@ -599,11 +624,10 @@ mod tests {
     async fn exec_returns_a_command_error_and_runs_the_remaining_commands() {
         let store = Store::default();
         run(&store, &[b"SET", b"key", b"hello"]).await.unwrap();
-        let mut transaction =
-            queue_transaction(&store, &[&[b"INCR", b"key"], &[b"GET", b"key"]]).await;
+        let mut client = queue_transaction(&store, &[&[b"INCR", b"key"], &[b"GET", b"key"]]).await;
 
         assert_eq!(
-            run_with_transaction(&store, &mut transaction, &[b"EXEC"]).await,
+            run_with_client(&store, &mut client, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![
                 RespValue::Error(b"ERR value is not an integer or out of range".to_vec()),
                 bulk(b"hello"),
@@ -618,7 +642,7 @@ mod tests {
         let mut second = queue_transaction(&store, &[&[b"SET", b"second", b"two"]]).await;
 
         assert_eq!(
-            run_with_transaction(&store, &mut first, &[b"EXEC"]).await,
+            run_with_client(&store, &mut first, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![RespValue::SimpleString(
                 b"OK".to_vec()
             )]))
@@ -630,7 +654,7 @@ mod tests {
         );
 
         assert_eq!(
-            run_with_transaction(&store, &mut second, &[b"EXEC"]).await,
+            run_with_client(&store, &mut second, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![RespValue::SimpleString(
                 b"OK".to_vec()
             )]))
@@ -641,11 +665,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn exec_blpop_returns_immediately_for_a_missing_key() {
         let store = Store::default();
-        let mut transaction = queue_transaction(&store, &[&[b"BLPOP", b"jobs", b"0"]]).await;
+        let mut client = queue_transaction(&store, &[&[b"BLPOP", b"jobs", b"0"]]).await;
 
         let reply = timeout(
             Duration::from_secs(1),
-            run_with_transaction(&store, &mut transaction, &[b"EXEC"]),
+            run_with_client(&store, &mut client, &[b"EXEC"]),
         )
         .await
         .expect("EXEC must not wait for a push");
@@ -657,10 +681,10 @@ mod tests {
     async fn exec_blpop_pops_an_existing_item() {
         let store = Store::default();
         run(&store, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
-        let mut transaction = queue_transaction(&store, &[&[b"BLPOP", b"jobs", b"0"]]).await;
+        let mut client = queue_transaction(&store, &[&[b"BLPOP", b"jobs", b"0"]]).await;
 
         assert_eq!(
-            run_with_transaction(&store, &mut transaction, &[b"EXEC"]).await,
+            run_with_client(&store, &mut client, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![RespValue::Array(vec![
                 bulk(b"jobs"),
                 bulk(b"work")
@@ -681,12 +705,12 @@ mod tests {
         let second = queue_transaction(&store, &commands).await;
         let start = std::sync::Arc::new(tokio::sync::Barrier::new(2));
 
-        let spawn_exec = |mut transaction: Transaction| {
+        let spawn_exec = |mut client: ClientState| {
             let store = store.clone();
             let start = start.clone();
             tokio::spawn(async move {
                 start.wait().await;
-                run_with_transaction(&store, &mut transaction, &[b"EXEC"])
+                run_with_client(&store, &mut client, &[b"EXEC"])
                     .await
                     .unwrap()
             })
@@ -711,7 +735,7 @@ mod tests {
         tokio::pin!(blocked);
         assert_waiting(blocked.as_mut()).await;
 
-        let mut transaction = queue_transaction(
+        let mut client = queue_transaction(
             &store,
             &[
                 &[b"RPUSH", b"jobs", b"a"],
@@ -722,7 +746,7 @@ mod tests {
         .await;
 
         assert_eq!(
-            run_with_transaction(&store, &mut transaction, &[b"EXEC"]).await,
+            run_with_client(&store, &mut client, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![
                 RespValue::Integer(1),
                 bulk(b"a"),
@@ -738,20 +762,20 @@ mod tests {
     #[tokio::test]
     async fn discard_drops_queued_commands_and_ends_the_transaction() {
         let store = Store::default();
-        let mut transaction = None;
-        run_with_transaction(&store, &mut transaction, &[b"MULTI"])
+        let mut client = ClientState::new();
+        run_with_client(&store, &mut client, &[b"MULTI"])
             .await
             .unwrap();
-        run_with_transaction(&store, &mut transaction, &[b"SET", b"key", b"value"])
+        run_with_client(&store, &mut client, &[b"SET", b"key", b"value"])
             .await
             .unwrap();
 
         assert_eq!(
-            run_with_transaction(&store, &mut transaction, &[b"DISCARD"]).await,
+            run_with_client(&store, &mut client, &[b"DISCARD"]).await,
             Ok(RespValue::SimpleString(b"OK".to_vec()))
         );
         assert_eq!(
-            run_with_transaction(&store, &mut transaction, &[b"GET", b"key"]).await,
+            run_with_client(&store, &mut client, &[b"GET", b"key"]).await,
             Ok(RespValue::NullBulkString)
         );
     }
