@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
@@ -31,7 +30,7 @@ async fn main() {
 
 async fn handle_connection(stream: TcpStream, store: Store) -> Result<(), HandlerError> {
     let mut handler = RespHandler::new(stream);
-    let mut transaction_request_queue: Option<VecDeque<_>> = None;
+    let mut transaction_request_queue = None;
 
     while let Some(request) = handler.read_value().await? {
         let reply =

@@ -80,40 +80,44 @@ impl From<DatabaseError> for CommandError {
     }
 }
 
+pub(crate) struct Command {
+    command: Vec<u8>,
+    args: CommandArgs,
+}
+
 type CommandArgs = std::vec::IntoIter<RespValue>;
+
+type TransactionRequestQueue = Option<VecDeque<Command>>;
 
 pub(super) async fn command_reply(
     request: RespValue,
     store: &Store,
-    transaction_request_queue: &mut Option<VecDeque<RespValue>>,
+    transaction_request_queue: &mut TransactionRequestQueue,
 ) -> Result<RespValue, CommandError> {
-    let (command, args) = parse_command(request)?;
+    let command = parse_command(request)?;
 
-    if command.eq_ignore_ascii_case(b"EXEC") {
-        return exec(args, store, transaction_request_queue).await;
+    if command.command.eq_ignore_ascii_case(b"EXEC") {
+        return exec(command.args, store, transaction_request_queue).await;
     }
 
-    if command.eq_ignore_ascii_case(b"MULTI") {
-        return multi(args, store, transaction_request_queue);
+    if command.command.eq_ignore_ascii_case(b"MULTI") {
+        return multi(command.args, store, transaction_request_queue);
     }
 
-    if command.eq_ignore_ascii_case(b"DISCARD") {
-        return discard(args, store, transaction_request_queue);
+    if command.command.eq_ignore_ascii_case(b"DISCARD") {
+        return discard(command.args, store, transaction_request_queue);
     }
 
     if let Some(queue) = transaction_request_queue.as_mut() {
-        let mut queued = vec![RespValue::BulkString(command)];
-        queued.extend(args);
-
-        queue.push_back(RespValue::Array(queued));
+        queue.push_back(command);
 
         return Ok(RespValue::SimpleString(b"QUEUED".to_vec()));
     }
 
-    execute_command(&command, args, store).await
+    execute_command(&command.command, command.args, store).await
 }
 
-fn parse_command(request: RespValue) -> Result<(Vec<u8>, CommandArgs), CommandError> {
+fn parse_command(request: RespValue) -> Result<Command, CommandError> {
     let RespValue::Array(items) = request else {
         return Err(CommandError::UnsupportedCommand);
     };
@@ -124,7 +128,7 @@ fn parse_command(request: RespValue) -> Result<(Vec<u8>, CommandArgs), CommandEr
         return Err(CommandError::UnsupportedCommand);
     };
 
-    Ok((command, args))
+    Ok(Command { command, args })
 }
 
 async fn execute_command(
@@ -151,7 +155,7 @@ async fn execute_command(
 fn discard(
     mut args: CommandArgs,
     _store: &Store,
-    transaction_request_queue: &mut Option<VecDeque<RespValue>>,
+    transaction_request_queue: &mut TransactionRequestQueue,
 ) -> Result<RespValue, CommandError> {
     let None = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
@@ -169,7 +173,7 @@ fn discard(
 async fn exec(
     mut args: CommandArgs,
     store: &Store,
-    transaction_request_queue: &mut Option<VecDeque<RespValue>>,
+    transaction_request_queue: &mut TransactionRequestQueue,
 ) -> Result<RespValue, CommandError> {
     if args.next().is_some() {
         return Err(CommandError::WrongNumberOfArguments);
@@ -182,9 +186,7 @@ async fn exec(
     let mut replies = Vec::with_capacity(queue.len());
 
     for request in queue {
-        let (command, args) = parse_command(request)?;
-
-        let reply = match execute_command(&command, args, store).await {
+        let reply = match execute_command(&request.command, request.args, store).await {
             Ok(reply) => reply,
             Err(error) => error.into_reply(),
         };
@@ -198,7 +200,7 @@ async fn exec(
 fn multi(
     mut args: CommandArgs,
     _store: &Store,
-    transaction_request_queue: &mut Option<VecDeque<RespValue>>,
+    transaction_request_queue: &mut TransactionRequestQueue,
 ) -> Result<RespValue, CommandError> {
     let None = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
