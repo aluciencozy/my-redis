@@ -87,28 +87,28 @@ pub(crate) struct Command {
 
 type CommandArgs = std::vec::IntoIter<RespValue>;
 
-type TransactionRequestQueue = Option<VecDeque<Command>>;
+type Transaction = Option<VecDeque<Command>>;
 
 pub(super) async fn command_reply(
     request: RespValue,
     store: &Store,
-    transaction_request_queue: &mut TransactionRequestQueue,
+    transaction: &mut Transaction,
 ) -> Result<RespValue, CommandError> {
     let command = parse_command(request)?;
 
     if command.name.eq_ignore_ascii_case(b"EXEC") {
-        return exec(command.args, store, transaction_request_queue).await;
+        return exec(command.args, store, transaction).await;
     }
 
     if command.name.eq_ignore_ascii_case(b"MULTI") {
-        return multi(command.args, store, transaction_request_queue);
+        return multi(command.args, transaction);
     }
 
     if command.name.eq_ignore_ascii_case(b"DISCARD") {
-        return discard(command.args, store, transaction_request_queue);
+        return discard(command.args, transaction);
     }
 
-    if let Some(queue) = transaction_request_queue.as_mut() {
+    if let Some(queue) = transaction.as_mut() {
         queue.push_back(command);
 
         return Ok(RespValue::SimpleString(b"QUEUED".to_vec()));
@@ -152,18 +152,17 @@ async fn execute_command(command: Command, store: &Store) -> Result<RespValue, C
 
 fn discard(
     mut args: CommandArgs,
-    _store: &Store,
-    transaction_request_queue: &mut TransactionRequestQueue,
+    transaction: &mut Transaction,
 ) -> Result<RespValue, CommandError> {
     let None = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    if transaction_request_queue.is_none() {
+    if transaction.is_none() {
         return Err(CommandError::DiscardWithoutMulti);
     };
 
-    *transaction_request_queue = None;
+    *transaction = None;
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
@@ -171,13 +170,13 @@ fn discard(
 async fn exec(
     mut args: CommandArgs,
     store: &Store,
-    transaction_request_queue: &mut TransactionRequestQueue,
+    transaction: &mut Transaction,
 ) -> Result<RespValue, CommandError> {
     if args.next().is_some() {
         return Err(CommandError::WrongNumberOfArguments);
     }
 
-    let Some(queue) = transaction_request_queue.take() else {
+    let Some(queue) = transaction.take() else {
         return Err(CommandError::ExecWithoutMulti);
     };
 
@@ -195,21 +194,17 @@ async fn exec(
     Ok(RespValue::Array(replies))
 }
 
-fn multi(
-    mut args: CommandArgs,
-    _store: &Store,
-    transaction_request_queue: &mut TransactionRequestQueue,
-) -> Result<RespValue, CommandError> {
+fn multi(mut args: CommandArgs, transaction: &mut Transaction) -> Result<RespValue, CommandError> {
     let None = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    if transaction_request_queue.is_some() {
+    if transaction.is_some() {
         // change to more accurate error later
         return Err(CommandError::UnsupportedCommand);
     };
 
-    *transaction_request_queue = Some(VecDeque::new());
+    *transaction = Some(VecDeque::new());
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
@@ -480,8 +475,8 @@ mod tests {
 
     async fn run(store: &Store, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
         let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
-        let mut transaction_request_queue = None;
-        command_reply(request, store, &mut transaction_request_queue).await
+        let mut transaction = None;
+        command_reply(request, store, &mut transaction).await
     }
 
     #[tokio::test]
