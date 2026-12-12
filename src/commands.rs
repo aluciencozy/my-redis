@@ -83,56 +83,90 @@ pub(super) async fn command_reply(
     store: &Store,
     transaction_request_queue: &mut Option<VecDeque<RespValue>>,
 ) -> Result<RespValue, CommandError> {
+    let (command, args) = parse_command(request)?;
+
+    if command.eq_ignore_ascii_case(b"EXEC") {
+        return exec(args, store, transaction_request_queue).await;
+    }
+
+    if command.eq_ignore_ascii_case(b"MULTI") {
+        return multi(args, store, transaction_request_queue);
+    }
+
+    if let Some(queue) = transaction_request_queue.as_mut() {
+        let mut queued = vec![RespValue::BulkString(command)];
+        queued.extend(args);
+
+        queue.push_back(RespValue::Array(queued));
+
+        return Ok(RespValue::SimpleString(b"QUEUED".to_vec()));
+    }
+
+    execute_command(&command, args, store).await
+}
+
+fn parse_command(request: RespValue) -> Result<(Vec<u8>, CommandArgs), CommandError> {
     let RespValue::Array(items) = request else {
         return Err(CommandError::UnsupportedCommand);
     };
 
     let mut args = items.into_iter();
+
     let Some(RespValue::BulkString(command)) = args.next() else {
         return Err(CommandError::UnsupportedCommand);
     };
 
-    let reply = match command.as_slice() {
-        command if command.eq_ignore_ascii_case(b"EXEC") => {
-            exec(args, store, transaction_request_queue)?
-        }
-        command if command.eq_ignore_ascii_case(b"MULTI") => {
-            multi(args, store, transaction_request_queue)?
-        }
-        command if command.eq_ignore_ascii_case(b"INCR") => incr(args, store)?,
-        command if command.eq_ignore_ascii_case(b"BLPOP") => blpop(args, store).await?,
-        command if command.eq_ignore_ascii_case(b"LPOP") => lpop(args, store)?,
-        command if command.eq_ignore_ascii_case(b"LLEN") => llen(args, store)?,
-        command if command.eq_ignore_ascii_case(b"LPUSH") => {
-            push_list(args, store, ListEnd::Front)?
-        }
-        command if command.eq_ignore_ascii_case(b"LRANGE") => lrange(args, store)?,
-        command if command.eq_ignore_ascii_case(b"RPUSH") => push_list(args, store, ListEnd::Back)?,
-        command if command.eq_ignore_ascii_case(b"SET") => set(args, store)?,
-        command if command.eq_ignore_ascii_case(b"GET") => get(args, store)?,
-        command if command.eq_ignore_ascii_case(b"ECHO") => echo(args)?,
-        command if command.eq_ignore_ascii_case(b"PING") => ping(args)?,
-        _ => return Err(CommandError::UnsupportedCommand),
-    };
-
-    Ok(reply)
+    Ok((command, args))
 }
 
-fn exec(
+async fn execute_command(
+    command: &[u8],
+    args: CommandArgs,
+    store: &Store,
+) -> Result<RespValue, CommandError> {
+    match command {
+        c if c.eq_ignore_ascii_case(b"INCR") => incr(args, store),
+        c if c.eq_ignore_ascii_case(b"BLPOP") => blpop(args, store).await,
+        c if c.eq_ignore_ascii_case(b"LPOP") => lpop(args, store),
+        c if c.eq_ignore_ascii_case(b"LLEN") => llen(args, store),
+        c if c.eq_ignore_ascii_case(b"LPUSH") => push_list(args, store, ListEnd::Front),
+        c if c.eq_ignore_ascii_case(b"LRANGE") => lrange(args, store),
+        c if c.eq_ignore_ascii_case(b"RPUSH") => push_list(args, store, ListEnd::Back),
+        c if c.eq_ignore_ascii_case(b"SET") => set(args, store),
+        c if c.eq_ignore_ascii_case(b"GET") => get(args, store),
+        c if c.eq_ignore_ascii_case(b"ECHO") => echo(args),
+        c if c.eq_ignore_ascii_case(b"PING") => ping(args),
+        _ => Err(CommandError::UnsupportedCommand),
+    }
+}
+
+async fn exec(
     mut args: CommandArgs,
-    _store: &Store,
+    store: &Store,
     transaction_request_queue: &mut Option<VecDeque<RespValue>>,
 ) -> Result<RespValue, CommandError> {
-    let None = args.next() else {
+    if args.next().is_some() {
         return Err(CommandError::WrongNumberOfArguments);
-    };
+    }
 
-    let Some(_queue) = transaction_request_queue else {
+    let Some(queue) = transaction_request_queue.take() else {
         return Err(CommandError::ExecWithoutMulti);
     };
 
-    *transaction_request_queue = None;
-    Ok(RespValue::Array(Vec::new()))
+    let mut replies = Vec::with_capacity(queue.len());
+
+    for request in queue {
+        let (command, args) = parse_command(request)?;
+
+        let reply = match execute_command(&command, args, store).await {
+            Ok(reply) => reply,
+            Err(error) => error.into_reply(),
+        };
+
+        replies.push(reply);
+    }
+
+    Ok(RespValue::Array(replies))
 }
 
 fn multi(
@@ -142,6 +176,11 @@ fn multi(
 ) -> Result<RespValue, CommandError> {
     let None = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    if transaction_request_queue.is_some() {
+        // change to more accurate error later
+        return Err(CommandError::UnsupportedCommand);
     };
 
     *transaction_request_queue = Some(VecDeque::new());
