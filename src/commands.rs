@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -87,7 +86,7 @@ pub(crate) struct Command {
 
 type CommandArgs = std::vec::IntoIter<RespValue>;
 
-type Transaction = Option<VecDeque<Command>>;
+type Transaction = Option<Vec<Command>>;
 
 pub(super) async fn command_reply(
     request: RespValue,
@@ -109,7 +108,7 @@ pub(super) async fn command_reply(
     }
 
     if let Some(queue) = transaction.as_mut() {
-        queue.push_back(command);
+        queue.push(command);
 
         return Ok(RespValue::SimpleString(b"QUEUED".to_vec()));
     }
@@ -204,7 +203,7 @@ fn multi(mut args: CommandArgs, transaction: &mut Transaction) -> Result<RespVal
         return Err(CommandError::UnsupportedCommand);
     };
 
-    *transaction = Some(VecDeque::new());
+    *transaction = Some(Vec::new());
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
