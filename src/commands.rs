@@ -81,7 +81,7 @@ impl From<DatabaseError> for CommandError {
 }
 
 pub(crate) struct Command {
-    command: Vec<u8>,
+    name: Vec<u8>,
     args: CommandArgs,
 }
 
@@ -96,15 +96,15 @@ pub(super) async fn command_reply(
 ) -> Result<RespValue, CommandError> {
     let command = parse_command(request)?;
 
-    if command.command.eq_ignore_ascii_case(b"EXEC") {
+    if command.name.eq_ignore_ascii_case(b"EXEC") {
         return exec(command.args, store, transaction_request_queue).await;
     }
 
-    if command.command.eq_ignore_ascii_case(b"MULTI") {
+    if command.name.eq_ignore_ascii_case(b"MULTI") {
         return multi(command.args, store, transaction_request_queue);
     }
 
-    if command.command.eq_ignore_ascii_case(b"DISCARD") {
+    if command.name.eq_ignore_ascii_case(b"DISCARD") {
         return discard(command.args, store, transaction_request_queue);
     }
 
@@ -114,7 +114,7 @@ pub(super) async fn command_reply(
         return Ok(RespValue::SimpleString(b"QUEUED".to_vec()));
     }
 
-    execute_command(&command.command, command.args, store).await
+    execute_command(command, store).await
 }
 
 fn parse_command(request: RespValue) -> Result<Command, CommandError> {
@@ -124,19 +124,17 @@ fn parse_command(request: RespValue) -> Result<Command, CommandError> {
 
     let mut args = items.into_iter();
 
-    let Some(RespValue::BulkString(command)) = args.next() else {
+    let Some(RespValue::BulkString(name)) = args.next() else {
         return Err(CommandError::UnsupportedCommand);
     };
 
-    Ok(Command { command, args })
+    Ok(Command { name, args })
 }
 
-async fn execute_command(
-    command: &[u8],
-    args: CommandArgs,
-    store: &Store,
-) -> Result<RespValue, CommandError> {
-    match command {
+async fn execute_command(command: Command, store: &Store) -> Result<RespValue, CommandError> {
+    let Command { name, args } = command;
+
+    match name.as_slice() {
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, store),
         c if c.eq_ignore_ascii_case(b"BLPOP") => blpop(args, store).await,
         c if c.eq_ignore_ascii_case(b"LPOP") => lpop(args, store),
@@ -185,8 +183,8 @@ async fn exec(
 
     let mut replies = Vec::with_capacity(queue.len());
 
-    for request in queue {
-        let reply = match execute_command(&request.command, request.args, store).await {
+    for command in queue {
+        let reply = match execute_command(command, store).await {
             Ok(reply) => reply,
             Err(error) => error.into_reply(),
         };
