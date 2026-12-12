@@ -144,6 +144,7 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
 
     match name.as_slice() {
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
+        c if c.eq_ignore_ascii_case(b"BLPOP") => blpop_nowait(args, db),
         c if c.eq_ignore_ascii_case(b"LPOP") => lpop(args, db),
         c if c.eq_ignore_ascii_case(b"LLEN") => llen(args, db),
         c if c.eq_ignore_ascii_case(b"LPUSH") => push_list(args, db, ListEnd::Front),
@@ -174,7 +175,7 @@ fn discard(
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
 
-async fn exec(
+fn exec(
     mut args: CommandArgs,
     store: &Store,
     transaction: &mut Transaction,
@@ -189,8 +190,10 @@ async fn exec(
 
     let mut replies = Vec::with_capacity(queue.len());
 
+    let mut db = store.lock().unwrap();
+
     for command in queue {
-        let reply = match execute_with_store(command, store).await {
+        let reply = match execute_command(command, &mut db) {
             Ok(reply) => reply,
             Err(error) => error.into_reply(),
         };
@@ -224,6 +227,43 @@ fn incr(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandEr
     let value = db.incr(&key)?;
 
     Ok(RespValue::Integer(value))
+}
+
+fn blpop_nowait(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandError> {
+    let Some(RespValue::BulkString(key)) = args.next() else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    // Parse the seconds sent by the client and convert it to a duration
+    let _duration = match (args.next(), args.next()) {
+        (Some(RespValue::BulkString(seconds)), None) => {
+            let seconds = std::str::from_utf8(&seconds)
+                .map_err(|_| CommandError::InvalidUtf8)?
+                .parse::<f64>()
+                .map_err(|_| CommandError::InvalidTimeout)?;
+
+            if seconds == 0.0 {
+                None
+            } else {
+                Some(
+                    Duration::try_from_secs_f64(seconds)
+                        .map_err(|_| CommandError::InvalidTimeout)?,
+                )
+            }
+        }
+        _ => return Err(CommandError::WrongNumberOfArguments),
+    };
+
+    if let Some(mut items) = db.pop_front(&key, 1)?
+        && let Some(item) = items.pop()
+    {
+        return Ok(RespValue::Array(vec![
+            RespValue::BulkString(key),
+            RespValue::BulkString(item),
+        ]));
+    }
+
+    Ok(RespValue::NullArray)
 }
 
 async fn blpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
