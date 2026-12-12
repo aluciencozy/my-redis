@@ -473,9 +473,109 @@ mod tests {
     }
 
     async fn run(store: &Store, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
+        run_with_transaction(store, &mut None, parts).await
+    }
+
+    async fn run_with_transaction(
+        store: &Store,
+        transaction: &mut Transaction,
+        parts: &[&[u8]],
+    ) -> Result<RespValue, CommandError> {
         let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
+        command_reply(request, store, transaction).await
+    }
+
+    #[tokio::test]
+    async fn exec_runs_queued_commands_in_order() {
+        let store = Store::default();
         let mut transaction = None;
-        command_reply(request, store, &mut transaction).await
+
+        assert_eq!(
+            run_with_transaction(&store, &mut transaction, &[b"MULTI"]).await,
+            Ok(RespValue::SimpleString(b"OK".to_vec()))
+        );
+        assert_eq!(
+            run_with_transaction(&store, &mut transaction, &[b"SET", b"key", b"5"]).await,
+            Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
+        );
+        assert_eq!(
+            run_with_transaction(&store, &mut transaction, &[b"INCR", b"key"]).await,
+            Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
+        );
+        assert_eq!(
+            run(&store, &[b"GET", b"key"]).await,
+            Ok(RespValue::NullBulkString)
+        );
+
+        assert_eq!(
+            run_with_transaction(&store, &mut transaction, &[b"EXEC"]).await,
+            Ok(RespValue::Array(vec![
+                RespValue::SimpleString(b"OK".to_vec()),
+                RespValue::Integer(6),
+            ]))
+        );
+        assert_eq!(
+            run_with_transaction(&store, &mut transaction, &[b"GET", b"key"]).await,
+            Ok(bulk(b"6"))
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_returns_a_command_error_and_runs_the_remaining_commands() {
+        let store = Store::default();
+        let mut transaction = None;
+        run_with_transaction(&store, &mut transaction, &[b"MULTI"])
+            .await
+            .unwrap();
+        run_with_transaction(&store, &mut transaction, &[b"INCR"])
+            .await
+            .unwrap();
+        run_with_transaction(&store, &mut transaction, &[b"PING"])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            run_with_transaction(&store, &mut transaction, &[b"EXEC"]).await,
+            Ok(RespValue::Array(vec![
+                RespValue::Error(b"ERR wrong number of arguments".to_vec()),
+                RespValue::SimpleString(b"PONG".to_vec()),
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_drops_queued_commands_and_ends_the_transaction() {
+        let store = Store::default();
+        let mut transaction = None;
+        run_with_transaction(&store, &mut transaction, &[b"MULTI"])
+            .await
+            .unwrap();
+        run_with_transaction(&store, &mut transaction, &[b"SET", b"key", b"value"])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            run_with_transaction(&store, &mut transaction, &[b"DISCARD"]).await,
+            Ok(RespValue::SimpleString(b"OK".to_vec()))
+        );
+        assert_eq!(
+            run_with_transaction(&store, &mut transaction, &[b"GET", b"key"]).await,
+            Ok(RespValue::NullBulkString)
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_and_discard_require_an_active_transaction() {
+        let store = Store::default();
+
+        assert_eq!(
+            run(&store, &[b"EXEC"]).await,
+            Err(CommandError::ExecWithoutMulti)
+        );
+        assert_eq!(
+            run(&store, &[b"DISCARD"]).await,
+            Err(CommandError::DiscardWithoutMulti)
+        );
     }
 
     #[tokio::test]
