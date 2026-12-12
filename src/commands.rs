@@ -147,6 +147,7 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
     let Command { name, args } = command;
 
     match name.as_slice() {
+        c if c.eq_ignore_ascii_case(b"WATCH") => watch(args),
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
         c if c.eq_ignore_ascii_case(b"BLPOP") => blpop_nowait(args, db),
         c if c.eq_ignore_ascii_case(b"LPOP") => lpop(args, db),
@@ -160,6 +161,14 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
         c if c.eq_ignore_ascii_case(b"PING") => ping(args),
         _ => Err(CommandError::UnsupportedCommand),
     }
+}
+
+fn watch(mut args: CommandArgs) -> Result<RespValue, CommandError> {
+    let (Some(RespValue::BulkString(_key)), None) = (args.next(), args.next()) else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
 
 fn discard(
