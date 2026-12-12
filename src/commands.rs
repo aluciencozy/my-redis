@@ -136,7 +136,11 @@ async fn execute_with_store(command: Command, store: &Store) -> Result<RespValue
     }
 
     let mut db = store.lock().unwrap();
-    execute_command(command, &mut db)
+
+    let reply = execute_command(command, &mut db);
+    db.flush_pending_waiters();
+
+    reply
 }
 
 fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, CommandError> {
@@ -200,6 +204,8 @@ fn exec(
 
         replies.push(reply);
     }
+
+    db.flush_pending_waiters();
 
     Ok(RespValue::Array(replies))
 }

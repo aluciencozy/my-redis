@@ -51,6 +51,7 @@ type Waiters = HashMap<Vec<u8>, VecDeque<oneshot::Sender<Vec<u8>>>>;
 pub(crate) struct Database {
     entries: HashMap<Vec<u8>, Entry>,
     waiters: Waiters,
+    pending_waiter_keys: Vec<Vec<u8>>,
 }
 
 impl Database {
@@ -90,6 +91,14 @@ impl Database {
 
         if queue.is_empty() {
             self.waiters.remove(key);
+        }
+    }
+
+    pub(crate) fn flush_pending_waiters(&mut self) {
+        let pending_keys = std::mem::take(&mut self.pending_waiter_keys);
+
+        for key in pending_keys {
+            self.serve_waiters(&key);
         }
     }
 
@@ -251,7 +260,9 @@ impl Database {
 
         let len = list.len();
 
-        self.serve_waiters(&key);
+        if self.waiters.contains_key(&key) {
+            self.pending_waiter_keys.push(key);
+        }
 
         Ok(len)
     }
