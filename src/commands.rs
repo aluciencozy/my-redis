@@ -4,7 +4,7 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::db::{DatabaseError, ListEnd};
+use crate::db::{Database, DatabaseError, ListEnd};
 use crate::resp::RespValue;
 
 use crate::Store;
@@ -113,7 +113,7 @@ pub(super) async fn command_reply(
         return Ok(RespValue::SimpleString(b"QUEUED".to_vec()));
     }
 
-    execute_command(command, store).await
+    execute_with_store(command, store).await
 }
 
 fn parse_command(request: RespValue) -> Result<Command, CommandError> {
@@ -130,19 +130,27 @@ fn parse_command(request: RespValue) -> Result<Command, CommandError> {
     Ok(Command { name, args })
 }
 
-async fn execute_command(command: Command, store: &Store) -> Result<RespValue, CommandError> {
+async fn execute_with_store(command: Command, store: &Store) -> Result<RespValue, CommandError> {
+    if command.name.eq_ignore_ascii_case(b"BLPOP") {
+        return blpop(command.args, store).await;
+    }
+
+    let mut db = store.lock().unwrap();
+    execute_command(command, &mut db)
+}
+
+fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, CommandError> {
     let Command { name, args } = command;
 
     match name.as_slice() {
-        c if c.eq_ignore_ascii_case(b"INCR") => incr(args, store),
-        c if c.eq_ignore_ascii_case(b"BLPOP") => blpop(args, store).await,
-        c if c.eq_ignore_ascii_case(b"LPOP") => lpop(args, store),
-        c if c.eq_ignore_ascii_case(b"LLEN") => llen(args, store),
-        c if c.eq_ignore_ascii_case(b"LPUSH") => push_list(args, store, ListEnd::Front),
-        c if c.eq_ignore_ascii_case(b"LRANGE") => lrange(args, store),
-        c if c.eq_ignore_ascii_case(b"RPUSH") => push_list(args, store, ListEnd::Back),
-        c if c.eq_ignore_ascii_case(b"SET") => set(args, store),
-        c if c.eq_ignore_ascii_case(b"GET") => get(args, store),
+        c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
+        c if c.eq_ignore_ascii_case(b"LPOP") => lpop(args, db),
+        c if c.eq_ignore_ascii_case(b"LLEN") => llen(args, db),
+        c if c.eq_ignore_ascii_case(b"LPUSH") => push_list(args, db, ListEnd::Front),
+        c if c.eq_ignore_ascii_case(b"LRANGE") => lrange(args, db),
+        c if c.eq_ignore_ascii_case(b"RPUSH") => push_list(args, db, ListEnd::Back),
+        c if c.eq_ignore_ascii_case(b"SET") => set(args, db),
+        c if c.eq_ignore_ascii_case(b"GET") => get(args, db),
         c if c.eq_ignore_ascii_case(b"ECHO") => echo(args),
         c if c.eq_ignore_ascii_case(b"PING") => ping(args),
         _ => Err(CommandError::UnsupportedCommand),
@@ -182,7 +190,7 @@ async fn exec(
     let mut replies = Vec::with_capacity(queue.len());
 
     for command in queue {
-        let reply = match execute_command(command, store).await {
+        let reply = match execute_with_store(command, store).await {
             Ok(reply) => reply,
             Err(error) => error.into_reply(),
         };
@@ -208,12 +216,12 @@ fn multi(mut args: CommandArgs, transaction: &mut Transaction) -> Result<RespVal
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
 
-fn incr(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
+fn incr(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandError> {
     let (Some(RespValue::BulkString(key)), None) = (args.next(), args.next()) else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    let value = store.lock().unwrap().incr(&key)?;
+    let value = db.incr(&key)?;
 
     Ok(RespValue::Integer(value))
 }
@@ -296,7 +304,7 @@ async fn blpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, Comman
     ]))
 }
 
-fn lpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
+fn lpop(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandError> {
     let Some(RespValue::BulkString(key)) = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
     };
@@ -315,7 +323,7 @@ fn lpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError>
         _ => return Err(CommandError::WrongNumberOfArguments),
     };
 
-    let Some(mut items) = store.lock().unwrap().pop_front(&key, count.unwrap_or(1))? else {
+    let Some(mut items) = db.pop_front(&key, count.unwrap_or(1))? else {
         return if count.is_some() {
             Ok(RespValue::NullArray)
         } else {
@@ -335,18 +343,18 @@ fn lpop(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError>
     Ok(reply)
 }
 
-fn llen(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
+fn llen(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandError> {
     let (Some(RespValue::BulkString(key)), None) = (args.next(), args.next()) else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    let len = store.lock().unwrap().list_len(&key)?;
+    let len = db.list_len(&key)?;
     Ok(RespValue::Integer(len as i64))
 }
 
 fn push_list(
     mut args: CommandArgs,
-    store: &Store,
+    db: &mut Database,
     end: ListEnd,
 ) -> Result<RespValue, CommandError> {
     let Some(RespValue::BulkString(key)) = args.next() else {
@@ -365,12 +373,12 @@ fn push_list(
         return Err(CommandError::WrongNumberOfArguments);
     }
 
-    let len = store.lock().unwrap().push_list(key.clone(), items, end)?;
+    let len = db.push_list(key.clone(), items, end)?;
 
     Ok(RespValue::Integer(len as i64))
 }
 
-fn lrange(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
+fn lrange(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandError> {
     let (
         Some(RespValue::BulkString(list_key)),
         Some(RespValue::BulkString(start)),
@@ -390,13 +398,13 @@ fn lrange(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandErro
         return Err(CommandError::InvalidInteger);
     };
 
-    let items = store.lock().unwrap().list_range(&list_key, start, stop)?;
+    let items = db.list_range(&list_key, start, stop)?;
     Ok(RespValue::Array(
         items.into_iter().map(RespValue::BulkString).collect(),
     ))
 }
 
-fn set(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
+fn set(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandError> {
     let (Some(RespValue::BulkString(key)), Some(RespValue::BulkString(value))) =
         (args.next(), args.next())
     else {
@@ -431,17 +439,17 @@ fn set(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> 
         }
     };
 
-    store.lock().unwrap().set_string(key, value, expires_at);
+    db.set_string(key, value, expires_at);
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
 
-fn get(mut args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
+fn get(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandError> {
     let (Some(RespValue::BulkString(key)), None) = (args.next(), args.next()) else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    let value = store.lock().unwrap().get_string(&key)?;
+    let value = db.get_string(&key)?;
     Ok(match value {
         Some(bytes) => RespValue::BulkString(bytes),
         None => RespValue::NullBulkString,
