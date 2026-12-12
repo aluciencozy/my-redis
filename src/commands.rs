@@ -516,6 +516,20 @@ mod tests {
         command_reply(request, store, transaction).await
     }
 
+    async fn queue_transaction(store: &Store, commands: &[&[&[u8]]]) -> Transaction {
+        let mut transaction = None;
+        run_with_transaction(store, &mut transaction, &[b"MULTI"])
+            .await
+            .unwrap();
+        for command in commands {
+            assert_eq!(
+                run_with_transaction(store, &mut transaction, command).await,
+                Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
+            );
+        }
+        transaction
+    }
+
     #[tokio::test]
     async fn exec_runs_queued_commands_in_order() {
         let store = Store::default();
@@ -554,23 +568,140 @@ mod tests {
     #[tokio::test]
     async fn exec_returns_a_command_error_and_runs_the_remaining_commands() {
         let store = Store::default();
-        let mut transaction = None;
-        run_with_transaction(&store, &mut transaction, &[b"MULTI"])
-            .await
-            .unwrap();
-        run_with_transaction(&store, &mut transaction, &[b"INCR"])
-            .await
-            .unwrap();
-        run_with_transaction(&store, &mut transaction, &[b"PING"])
-            .await
-            .unwrap();
+        run(&store, &[b"SET", b"key", b"hello"]).await.unwrap();
+        let mut transaction =
+            queue_transaction(&store, &[&[b"INCR", b"key"], &[b"GET", b"key"]]).await;
 
         assert_eq!(
             run_with_transaction(&store, &mut transaction, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![
-                RespValue::Error(b"ERR wrong number of arguments".to_vec()),
-                RespValue::SimpleString(b"PONG".to_vec()),
+                RespValue::Error(b"ERR value is not an integer or out of range".to_vec()),
+                bulk(b"hello"),
             ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn clients_keep_independent_transaction_queues() {
+        let store = Store::default();
+        let mut first = queue_transaction(&store, &[&[b"SET", b"first", b"one"]]).await;
+        let mut second = queue_transaction(&store, &[&[b"SET", b"second", b"two"]]).await;
+
+        assert_eq!(
+            run_with_transaction(&store, &mut first, &[b"EXEC"]).await,
+            Ok(RespValue::Array(vec![RespValue::SimpleString(
+                b"OK".to_vec()
+            )]))
+        );
+        assert_eq!(run(&store, &[b"GET", b"first"]).await, Ok(bulk(b"one")));
+        assert_eq!(
+            run(&store, &[b"GET", b"second"]).await,
+            Ok(RespValue::NullBulkString)
+        );
+
+        assert_eq!(
+            run_with_transaction(&store, &mut second, &[b"EXEC"]).await,
+            Ok(RespValue::Array(vec![RespValue::SimpleString(
+                b"OK".to_vec()
+            )]))
+        );
+        assert_eq!(run(&store, &[b"GET", b"second"]).await, Ok(bulk(b"two")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exec_blpop_returns_immediately_for_a_missing_key() {
+        let store = Store::default();
+        let mut transaction = queue_transaction(&store, &[&[b"BLPOP", b"jobs", b"0"]]).await;
+
+        let reply = timeout(
+            Duration::from_secs(1),
+            run_with_transaction(&store, &mut transaction, &[b"EXEC"]),
+        )
+        .await
+        .expect("EXEC must not wait for a push");
+
+        assert_eq!(reply, Ok(RespValue::Array(vec![RespValue::NullArray])));
+    }
+
+    #[tokio::test]
+    async fn exec_blpop_pops_an_existing_item() {
+        let store = Store::default();
+        run(&store, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
+        let mut transaction = queue_transaction(&store, &[&[b"BLPOP", b"jobs", b"0"]]).await;
+
+        assert_eq!(
+            run_with_transaction(&store, &mut transaction, &[b"EXEC"]).await,
+            Ok(RespValue::Array(vec![RespValue::Array(vec![
+                bulk(b"jobs"),
+                bulk(b"work")
+            ])]))
+        );
+        assert_eq!(
+            run(&store, &[b"LLEN", b"jobs"]).await,
+            Ok(RespValue::Integer(0))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_execs_return_separate_runs_of_increments() {
+        let store = Store::default();
+        let incr: &[&[u8]] = &[b"INCR", b"counter"];
+        let commands = [incr; 64];
+        let first = queue_transaction(&store, &commands).await;
+        let second = queue_transaction(&store, &commands).await;
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+
+        let spawn_exec = |mut transaction: Transaction| {
+            let store = store.clone();
+            let start = start.clone();
+            tokio::spawn(async move {
+                start.wait().await;
+                run_with_transaction(&store, &mut transaction, &[b"EXEC"])
+                    .await
+                    .unwrap()
+            })
+        };
+        let first = spawn_exec(first);
+        let second = spawn_exec(second);
+        let (first, second) = tokio::join!(first, second);
+        let (first, second) = (first.unwrap(), second.unwrap());
+
+        let lower = RespValue::Array((1..=64).map(RespValue::Integer).collect());
+        let upper = RespValue::Array((65..=128).map(RespValue::Integer).collect());
+        assert!(
+            (first == lower && second == upper) || (first == upper && second == lower),
+            "transactions interleaved: {first:?}, {second:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exec_serves_blocked_clients_after_running_all_commands() {
+        let store = Store::default();
+        let blocked = run(&store, &[b"BLPOP", b"jobs", b"0"]);
+        tokio::pin!(blocked);
+        assert_waiting(blocked.as_mut()).await;
+
+        let mut transaction = queue_transaction(
+            &store,
+            &[
+                &[b"RPUSH", b"jobs", b"a"],
+                &[b"LPOP", b"jobs"],
+                &[b"RPUSH", b"jobs", b"b"],
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            run_with_transaction(&store, &mut transaction, &[b"EXEC"]).await,
+            Ok(RespValue::Array(vec![
+                RespValue::Integer(1),
+                bulk(b"a"),
+                RespValue::Integer(1)
+            ]))
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(1), blocked).await.unwrap(),
+            Ok(RespValue::Array(vec![bulk(b"jobs"), bulk(b"b")]))
         );
     }
 
