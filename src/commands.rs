@@ -454,7 +454,8 @@ mod tests {
 
     async fn run(store: &Store, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
         let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
-        command_reply(request, store).await
+        let mut transaction_request_queue = None;
+        command_reply(request, store, &mut transaction_request_queue).await
     }
 
     #[tokio::test]
