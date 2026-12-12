@@ -44,6 +44,9 @@ pub(super) enum CommandError {
 
     #[error("exec without multi")]
     ExecWithoutMulti,
+
+    #[error("discard without multi")]
+    DiscardWithoutMulti,
 }
 
 impl CommandError {
@@ -60,6 +63,7 @@ impl CommandError {
             Self::InvalidTimeout => b"ERR invalid timeout given",
             Self::IntegerOverflow => b"ERR increment or decrement would overflow",
             Self::ExecWithoutMulti => b"ERR EXEC without MULTI",
+            Self::DiscardWithoutMulti => b"ERR DISCARD without MULTI",
         };
         RespValue::Error(message.to_vec())
     }
@@ -91,6 +95,10 @@ pub(super) async fn command_reply(
 
     if command.eq_ignore_ascii_case(b"MULTI") {
         return multi(args, store, transaction_request_queue);
+    }
+
+    if command.eq_ignore_ascii_case(b"DISCARD") {
+        return discard(args, store, transaction_request_queue);
     }
 
     if let Some(queue) = transaction_request_queue.as_mut() {
@@ -138,6 +146,24 @@ async fn execute_command(
         c if c.eq_ignore_ascii_case(b"PING") => ping(args),
         _ => Err(CommandError::UnsupportedCommand),
     }
+}
+
+fn discard(
+    mut args: CommandArgs,
+    _store: &Store,
+    transaction_request_queue: &mut Option<VecDeque<RespValue>>,
+) -> Result<RespValue, CommandError> {
+    let None = args.next() else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    if transaction_request_queue.is_none() {
+        return Err(CommandError::DiscardWithoutMulti);
+    };
+
+    *transaction_request_queue = None;
+
+    Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
 
 async fn exec(
