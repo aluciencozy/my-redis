@@ -200,7 +200,7 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
     }
 }
 
-fn clear_watch_state(db: &mut Database, client: &mut ClientState) {
+pub(crate) fn clear_watch_state(db: &mut Database, client: &mut ClientState) {
     for key in &client.watched_keys {
         db.unregister_watcher(key, client.id);
     }

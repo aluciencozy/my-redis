@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::commands::ClientState;
+use crate::commands::{ClientState, clear_watch_state};
 use crate::db::Database;
 use crate::resp::{HandlerError, RespHandler};
 
@@ -33,8 +33,20 @@ async fn handle_connection(stream: TcpStream, store: Store) -> Result<(), Handle
     let mut handler = RespHandler::new(stream);
     let mut client = ClientState::new();
 
+    let result = connection_loop(&mut client, &store, &mut handler).await;
+
+    clear_watch_state(&mut store.lock().unwrap(), &mut client);
+
+    result
+}
+
+async fn connection_loop(
+    client: &mut ClientState,
+    store: &Store,
+    handler: &mut RespHandler,
+) -> Result<(), HandlerError> {
     while let Some(request) = handler.read_value().await? {
-        let reply = match commands::command_reply(request, &store, &mut client).await {
+        let reply = match commands::command_reply(request, store, client).await {
             Ok(reply) => reply,
             Err(error) => error.into_reply(),
         };
