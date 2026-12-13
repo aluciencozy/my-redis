@@ -265,8 +265,11 @@ fn exec(
 
     let mut db = store.lock().unwrap();
 
-    if client.dirty.load(Ordering::Relaxed) {
-        clear_watch_state(&mut db, client);
+    let dirty = client.dirty.load(Ordering::Relaxed);
+
+    clear_watch_state(&mut db, client);
+
+    if dirty {
         return Ok(RespValue::NullArray);
     }
 
@@ -280,7 +283,6 @@ fn exec(
     }
 
     db.flush_pending_waiters();
-    clear_watch_state(&mut db, client);
 
     Ok(RespValue::Array(replies))
 }
