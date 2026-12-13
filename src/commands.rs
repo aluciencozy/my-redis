@@ -125,7 +125,7 @@ pub(super) async fn command_reply(
     let command = parse_command(request)?;
 
     if command.name.eq_ignore_ascii_case(b"EXEC") {
-        return exec(command.args, store, &mut client.transaction);
+        return exec(command.args, store, client);
     }
 
     if command.name.eq_ignore_ascii_case(b"MULTI") {
@@ -239,19 +239,23 @@ fn discard(
 fn exec(
     mut args: CommandArgs,
     store: &Store,
-    transaction: &mut Transaction,
+    client: &mut ClientState,
 ) -> Result<RespValue, CommandError> {
     if args.next().is_some() {
         return Err(CommandError::WrongNumberOfArguments);
     }
 
-    let Some(queue) = transaction.take() else {
+    let Some(queue) = client.transaction.take() else {
         return Err(CommandError::ExecWithoutMulti);
     };
 
     let mut replies = Vec::with_capacity(queue.len());
 
     let mut db = store.lock().unwrap();
+
+    if client.dirty.load(Ordering::Relaxed) {
+        return Ok(RespValue::NullArray);
+    }
 
     for command in queue {
         let reply = match execute_command(command, &mut db) {
