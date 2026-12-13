@@ -73,6 +73,16 @@ impl Database {
             .insert(client_id, dirty);
     }
 
+    pub(super) fn mark_modified(&self, key: &[u8]) {
+        let Some(client_dirty_by_id) = self.watched_keys.get(key) else {
+            return;
+        };
+
+        for dirty in client_dirty_by_id.values() {
+            dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn register_waiter(&mut self, key: Vec<u8>, sender: oneshot::Sender<Vec<u8>>) {
         self.waiters.entry(key).or_default().push_back(sender);
     }
@@ -163,6 +173,8 @@ impl Database {
     }
 
     pub(super) fn set_string(&mut self, key: Vec<u8>, value: Vec<u8>, expires_at: Option<Instant>) {
+        self.mark_modified(&key);
+
         self.entries.insert(
             key,
             Entry {
