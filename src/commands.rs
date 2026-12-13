@@ -184,6 +184,7 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
     let Command { name, args } = command;
 
     match name.as_slice() {
+        c if c.eq_ignore_ascii_case(b"INFO") => info(args),
         c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
         c if c.eq_ignore_ascii_case(b"BLPOP") => blpop_nowait(args, db),
@@ -197,6 +198,20 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
         c if c.eq_ignore_ascii_case(b"ECHO") => echo(args),
         c if c.eq_ignore_ascii_case(b"PING") => ping(args),
         _ => Err(CommandError::UnsupportedCommand),
+    }
+}
+
+fn info(mut args: CommandArgs) -> Result<RespValue, CommandError> {
+    match args.next() {
+        Some(RespValue::BulkString(arg)) => match arg.as_slice() {
+            a if a.eq_ignore_ascii_case(b"replication") => {
+                Ok(RespValue::BulkString(b"role:master".to_vec()))
+            }
+            _ => Err(CommandError::UnsupportedCommand),
+        },
+        Some(_) => Err(CommandError::WrongType),
+        // handle no argument later
+        None => Err(CommandError::WrongNumberOfArguments),
     }
 }
 
