@@ -650,6 +650,255 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watch_aborts_exec_for_all_watchers_without_running_queued_commands() {
+        let store = Store::default();
+        run(&store, &[b"SET", b"watched", b"old"]).await.unwrap();
+        let mut first = ClientState::new();
+        let mut second = ClientState::new();
+
+        for client in [&mut first, &mut second] {
+            assert_eq!(
+                run_with_client(&store, client, &[b"WATCH", b"watched"]).await,
+                Ok(RespValue::SimpleString(b"OK".to_vec()))
+            );
+            run_with_client(&store, client, &[b"MULTI"]).await.unwrap();
+            assert_eq!(
+                run_with_client(&store, client, &[b"SET", b"queued", b"value"]).await,
+                Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
+            );
+        }
+        run(&store, &[b"SET", b"watched", b"new"]).await.unwrap();
+        assert_eq!(
+            run_with_client(&store, &mut first, &[b"UNWATCH"]).await,
+            Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
+        );
+
+        for client in [&mut first, &mut second] {
+            assert_eq!(
+                run_with_client(&store, client, &[b"EXEC"]).await,
+                Ok(RespValue::NullArray)
+            );
+            assert_eq!(
+                run(&store, &[b"GET", b"queued"]).await,
+                Ok(RespValue::NullBulkString)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_tracks_each_key_and_ignores_unrelated_changes() {
+        let store = Store::default();
+        let mut client = ClientState::new();
+        for key in [b"first".as_slice(), b"second"] {
+            run(&store, &[b"SET", key, b"old"]).await.unwrap();
+        }
+
+        for (changed, expected) in [
+            (
+                b"unrelated".as_slice(),
+                RespValue::Array(vec![bulk(b"done")]),
+            ),
+            (b"first", RespValue::NullArray),
+            (b"second", RespValue::NullArray),
+        ] {
+            run_with_client(&store, &mut client, &[b"WATCH", b"first", b"second"])
+                .await
+                .unwrap();
+            run_with_client(&store, &mut client, &[b"MULTI"])
+                .await
+                .unwrap();
+            run_with_client(&store, &mut client, &[b"ECHO", b"done"])
+                .await
+                .unwrap();
+            run(&store, &[b"SET", changed, b"new"]).await.unwrap();
+
+            assert_eq!(
+                run_with_client(&store, &mut client, &[b"EXEC"]).await,
+                Ok(expected),
+                "changed key: {changed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_detects_creation_of_missing_or_previously_expired_keys() {
+        for was_expired in [false, true] {
+            let store = Store::default();
+            let mut client = ClientState::new();
+            if was_expired {
+                store.lock().unwrap().set_string(
+                    b"key".to_vec(),
+                    b"old".to_vec(),
+                    Some(Instant::now()),
+                );
+            }
+
+            run_with_client(&store, &mut client, &[b"WATCH", b"key"])
+                .await
+                .unwrap();
+            assert!(!client.dirty.load(Ordering::Relaxed));
+            run_with_client(&store, &mut client, &[b"MULTI"])
+                .await
+                .unwrap();
+            run(&store, &[b"SET", b"key", b"new"]).await.unwrap();
+
+            assert_eq!(
+                run_with_client(&store, &mut client, &[b"EXEC"]).await,
+                Ok(RespValue::NullArray),
+                "previously expired: {was_expired}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_detects_expiration_of_a_watched_key_without_an_intervening_access() {
+        let store = Store::default();
+        let mut client = ClientState::new();
+        run(&store, &[b"SET", b"key", b"value"]).await.unwrap();
+        run_with_client(&store, &mut client, &[b"WATCH", b"key"])
+            .await
+            .unwrap();
+        run_with_client(&store, &mut client, &[b"MULTI"])
+            .await
+            .unwrap();
+
+        // Make the deadline due without looking up the key or notifying its watchers.
+        store.lock().unwrap().expire_now(b"key");
+
+        assert_eq!(
+            run_with_client(&store, &mut client, &[b"EXEC"]).await,
+            Ok(RespValue::NullArray)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_and_no_op_mutations_do_not_invalidate_watches() {
+        let store = Store::default();
+        let mut client = ClientState::new();
+        run(&store, &[b"SET", b"string", b"value"]).await.unwrap();
+        run(&store, &[b"RPUSH", b"list", b"item"]).await.unwrap();
+        run_with_client(
+            &store,
+            &mut client,
+            &[b"WATCH", b"string", b"list", b"missing"],
+        )
+        .await
+        .unwrap();
+        run_with_client(&store, &mut client, &[b"MULTI"])
+            .await
+            .unwrap();
+        run_with_client(&store, &mut client, &[b"LLEN", b"list"])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            run(&store, &[b"INCR", b"string"]).await,
+            Err(CommandError::InvalidInteger)
+        );
+        assert_eq!(
+            run(&store, &[b"LPUSH", b"string", b"item"]).await,
+            Err(CommandError::WrongType)
+        );
+        assert_eq!(
+            run(&store, &[b"LPOP", b"list", b"0"]).await,
+            Ok(RespValue::Array(vec![]))
+        );
+        assert_eq!(
+            run(&store, &[b"LPOP", b"missing"]).await,
+            Ok(RespValue::NullBulkString)
+        );
+        assert_eq!(
+            run_with_client(&store, &mut client, &[b"EXEC"]).await,
+            Ok(RespValue::Array(vec![RespValue::Integer(1)]))
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_discard_and_unwatch_clear_watch_registrations_and_dirty_state() {
+        for (command, dirty, expected) in [
+            (b"EXEC".as_slice(), false, RespValue::Array(vec![])),
+            (b"EXEC", true, RespValue::NullArray),
+            (b"DISCARD", true, RespValue::SimpleString(b"OK".to_vec())),
+            (b"UNWATCH", true, RespValue::SimpleString(b"OK".to_vec())),
+        ] {
+            let store = Store::default();
+            let mut client = ClientState::new();
+            run_with_client(&store, &mut client, &[b"WATCH", b"first", b"second"])
+                .await
+                .unwrap();
+            if command != b"UNWATCH" {
+                run_with_client(&store, &mut client, &[b"MULTI"])
+                    .await
+                    .unwrap();
+            }
+            if dirty {
+                run(&store, &[b"SET", b"first", b"value"]).await.unwrap();
+            }
+            assert_eq!(client.dirty.load(Ordering::Relaxed), dirty);
+
+            assert_eq!(
+                run_with_client(&store, &mut client, &[command]).await,
+                Ok(expected),
+                "command: {command:?}, initially dirty: {dirty}"
+            );
+            assert!(client.watched_keys.is_empty());
+            assert!(!client.dirty.load(Ordering::Relaxed));
+            let db = store.lock().unwrap();
+            assert_eq!(db.watcher_count(b"first"), 0);
+            assert_eq!(db.watcher_count(b"second"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_removes_only_the_disconnected_clients_watches() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let store = Store::default();
+        let mut remaining = ClientState::new();
+        run_with_client(&store, &mut remaining, &[b"WATCH", b"shared"])
+            .await
+            .unwrap();
+        run_with_client(&store, &mut remaining, &[b"MULTI"])
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut socket = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_socket, _) = listener.accept().await.unwrap();
+        let connection = tokio::spawn(crate::handle_connection(server_socket, store.clone()));
+
+        let watch = RespValue::Array(vec![bulk(b"WATCH"), bulk(b"shared"), bulk(b"private")]);
+        timeout(Duration::from_secs(1), async {
+            socket.write_all(&watch.encode()).await.unwrap();
+            let mut reply = [0; 5];
+            socket.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"+OK\r\n");
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.lock().unwrap().watcher_count(b"shared"), 2);
+        assert_eq!(store.lock().unwrap().watcher_count(b"private"), 1);
+
+        drop(socket);
+        timeout(Duration::from_secs(1), connection)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.lock().unwrap().watcher_count(b"shared"), 1);
+        assert_eq!(store.lock().unwrap().watcher_count(b"private"), 0);
+
+        run(&store, &[b"SET", b"shared", b"value"]).await.unwrap();
+        assert_eq!(
+            run_with_client(&store, &mut remaining, &[b"EXEC"]).await,
+            Ok(RespValue::NullArray)
+        );
+    }
+
+    #[tokio::test]
     async fn exec_runs_queued_commands_in_order() {
         let store = Store::default();
         let mut client = ClientState::new();

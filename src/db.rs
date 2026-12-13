@@ -338,6 +338,17 @@ impl Database {
 }
 
 #[cfg(test)]
+impl Database {
+    pub(super) fn expire_now(&mut self, key: &[u8]) {
+        self.entries.get_mut(key).unwrap().expires_at = Some(Instant::now());
+    }
+
+    pub(super) fn watcher_count(&self, key: &[u8]) -> usize {
+        self.watched_keys.get(key).map_or(0, HashMap::len)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
