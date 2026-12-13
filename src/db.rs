@@ -83,6 +83,18 @@ impl Database {
         }
     }
 
+    pub(super) fn unregister_watcher(&mut self, key: &[u8], client_id: u64) {
+        let Some(client_dirty_by_id) = self.watched_keys.get_mut(key) else {
+            return;
+        };
+
+        client_dirty_by_id.remove(&client_id);
+
+        if client_dirty_by_id.is_empty() {
+            self.watched_keys.remove(key);
+        }
+    }
+
     pub(super) fn register_waiter(&mut self, key: Vec<u8>, sender: oneshot::Sender<Vec<u8>>) {
         self.waiters.entry(key).or_default().push_back(sender);
     }

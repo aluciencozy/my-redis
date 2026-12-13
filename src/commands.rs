@@ -7,7 +7,7 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::db::{Database, DatabaseError, ListEnd};
+use crate::db::{self, Database, DatabaseError, ListEnd};
 use crate::resp::RespValue;
 
 use crate::Store;
@@ -133,7 +133,7 @@ pub(super) async fn command_reply(
     }
 
     if command.name.eq_ignore_ascii_case(b"DISCARD") {
-        return discard(command.args, &mut client.transaction);
+        return discard(command.args, &mut store.lock().unwrap(), client);
     }
 
     if command.name.eq_ignore_ascii_case(b"WATCH") {
@@ -195,6 +195,16 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
     }
 }
 
+fn clear_watch_state(db: &mut Database, client: &mut ClientState) {
+    for key in &client.watched_keys {
+        db.unregister_watcher(key, client.id);
+    }
+
+    client.watched_keys.clear();
+
+    client.dirty.store(false, Ordering::Relaxed);
+}
+
 fn watch(
     mut args: CommandArgs,
     store: &Store,
@@ -221,17 +231,19 @@ fn watch(
 
 fn discard(
     mut args: CommandArgs,
-    transaction: &mut Transaction,
+    db: &mut Database,
+    client: &mut ClientState,
 ) -> Result<RespValue, CommandError> {
     let None = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    if transaction.is_none() {
+    if client.transaction.is_none() {
         return Err(CommandError::DiscardWithoutMulti);
     };
 
-    *transaction = None;
+    client.transaction = None;
+    clear_watch_state(db, client);
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
@@ -254,6 +266,7 @@ fn exec(
     let mut db = store.lock().unwrap();
 
     if client.dirty.load(Ordering::Relaxed) {
+        clear_watch_state(&mut db, client);
         return Ok(RespValue::NullArray);
     }
 
@@ -267,6 +280,7 @@ fn exec(
     }
 
     db.flush_pending_waiters();
+    clear_watch_state(&mut db, client);
 
     Ok(RespValue::Array(replies))
 }
