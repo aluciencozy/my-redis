@@ -140,6 +140,10 @@ pub(super) async fn command_reply(
         return watch(command.args, store, client);
     }
 
+    if command.name.eq_ignore_ascii_case(b"UNWATCH") {
+        return unwatch(command.args, &mut store.lock().unwrap(), client);
+    }
+
     if let Some(queue) = client.transaction.as_mut() {
         queue.push(command);
 
@@ -203,6 +207,20 @@ fn clear_watch_state(db: &mut Database, client: &mut ClientState) {
     client.watched_keys.clear();
 
     client.dirty.store(false, Ordering::Relaxed);
+}
+
+fn unwatch(
+    mut args: CommandArgs,
+    db: &mut Database,
+    client: &mut ClientState,
+) -> Result<RespValue, CommandError> {
+    let None = args.next() else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    clear_watch_state(db, client);
+
+    Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
 
 fn watch(
