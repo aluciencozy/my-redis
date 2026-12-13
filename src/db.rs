@@ -214,7 +214,9 @@ impl Database {
             self.entries.remove(key);
         }
 
-        self.mark_modified(key);
+        if count != 0 {
+            self.mark_modified(key);
+        }
 
         Ok(Some(items))
     }
