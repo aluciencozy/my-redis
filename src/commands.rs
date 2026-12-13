@@ -210,7 +210,7 @@ fn watch(
     store: &Store,
     client: &mut ClientState,
 ) -> Result<RespValue, CommandError> {
-    let (Some(RespValue::BulkString(key)), None) = (args.next(), args.next()) else {
+    let Some(RespValue::BulkString(key)) = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
@@ -220,14 +220,25 @@ fn watch(
 
     let mut db = store.lock().unwrap();
 
-    if db.remove_if_expired(&key) {
-        return Ok(RespValue::SimpleString(b"OK".to_vec()));
+    if !db.remove_if_expired(&key) {
+        client.watched_keys.insert(key.clone());
+
+        let dirty = Arc::clone(&client.dirty);
+        db.register_watcher(key, client.id, dirty);
     }
 
-    client.watched_keys.insert(key.clone());
+    for arg in args {
+        let RespValue::BulkString(key) = arg else {
+            return Err(CommandError::WrongNumberOfArguments);
+        };
 
-    let dirty = Arc::clone(&client.dirty);
-    db.register_watcher(key, client.id, dirty);
+        if !db.remove_if_expired(&key) {
+            client.watched_keys.insert(key.clone());
+
+            let dirty = Arc::clone(&client.dirty);
+            db.register_watcher(key, client.id, dirty);
+        }
+    }
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
