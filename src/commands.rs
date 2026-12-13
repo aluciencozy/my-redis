@@ -238,24 +238,22 @@ fn watch(
 
     let mut db = store.lock().unwrap();
 
-    if !db.remove_if_expired(&key) {
-        client.watched_keys.insert(key.clone());
+    db.remove_if_expired(&key);
+    client.watched_keys.insert(key.clone());
 
-        let dirty = Arc::clone(&client.dirty);
-        db.register_watcher(key, client.id, dirty);
-    }
+    let dirty = Arc::clone(&client.dirty);
+    db.register_watcher(key, client.id, dirty);
 
     for arg in args {
         let RespValue::BulkString(key) = arg else {
             return Err(CommandError::WrongNumberOfArguments);
         };
 
-        if !db.remove_if_expired(&key) {
-            client.watched_keys.insert(key.clone());
+        db.remove_if_expired(&key);
+        client.watched_keys.insert(key.clone());
 
-            let dirty = Arc::clone(&client.dirty);
-            db.register_watcher(key, client.id, dirty);
-        }
+        let dirty = Arc::clone(&client.dirty);
+        db.register_watcher(key, client.id, dirty);
     }
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
