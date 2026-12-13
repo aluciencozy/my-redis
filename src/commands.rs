@@ -210,6 +210,7 @@ fn clear_watch_state(db: &mut Database, client: &mut ClientState) {
     client.dirty.store(false, Ordering::Relaxed);
 }
 
+// Returns an OK simple string with no operations since exec already clears the watch state
 fn unwatch_in_transaction(mut args: CommandArgs) -> Result<RespValue, CommandError> {
     let None = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
