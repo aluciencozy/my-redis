@@ -1,3 +1,4 @@
+use std::num::ParseIntError;
 use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
@@ -13,8 +14,27 @@ mod resp;
 type Store = Arc<Mutex<Database>>;
 
 #[tokio::main]
-async fn main() {
-    let listener = TcpListener::bind("127.0.0.1:6379").await.unwrap();
+async fn main() -> Result<(), ParseIntError> {
+    let mut args = std::env::args().skip(1);
+    let mut port: u16 = 6379;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--port" => {
+                // Consume the next argument and parse it
+                port = match args.next() {
+                    Some(port) => port.trim().parse::<u16>()?,
+                    None => panic!("Please specify a port number"),
+                };
+            }
+            unknown_arg => {
+                // Handle unknown arguments
+                panic!("Unknown argument: {unknown_arg}");
+            }
+        }
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     let store: Store = Arc::new(Mutex::new(Database::new()));
 
     loop {
