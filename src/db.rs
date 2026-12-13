@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -52,11 +53,25 @@ pub(crate) struct Database {
     entries: HashMap<Vec<u8>, Entry>,
     waiters: Waiters,
     pending_waiter_keys: Vec<Vec<u8>>,
+    watched_keys: HashMap<Vec<u8>, HashMap<u64, Arc<AtomicBool>>>,
 }
 
 impl Database {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn register_watcher(
+        &mut self,
+        key: Vec<u8>,
+        client_id: u64,
+        dirty: Arc<AtomicBool>,
+    ) {
+        let id_to_dirty = self.watched_keys.entry(key).or_default();
+
+        if id_to_dirty.contains_key(&client_id) {
+            id_to_dirty.insert(client_id, dirty);
+        }
     }
 
     pub(super) fn register_waiter(&mut self, key: Vec<u8>, sender: oneshot::Sender<Vec<u8>>) {

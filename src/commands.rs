@@ -137,11 +137,7 @@ pub(super) async fn command_reply(
     }
 
     if command.name.eq_ignore_ascii_case(b"WATCH") {
-        return watch(
-            command.args,
-            &mut client.transaction,
-            &mut client.watched_keys,
-        );
+        return watch(command.args, store, client);
     }
 
     if let Some(queue) = client.transaction.as_mut() {
@@ -201,18 +197,24 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
 
 fn watch(
     mut args: CommandArgs,
-    transaction: &mut Transaction,
-    watched_keys: &mut WatchedKeys,
+    store: &Store,
+    client: &mut ClientState,
 ) -> Result<RespValue, CommandError> {
     let (Some(RespValue::BulkString(key)), None) = (args.next(), args.next()) else {
         return Err(CommandError::WrongNumberOfArguments);
     };
 
-    if transaction.is_some() {
+    if client.transaction.is_some() {
         return Err(CommandError::WatchInsideMulti);
     };
 
-    watched_keys.insert(key);
+    client.watched_keys.insert(key.clone());
+
+    let dirty = Arc::clone(&client.dirty);
+    store
+        .lock()
+        .unwrap()
+        .register_watcher(key, client.id, dirty);
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
