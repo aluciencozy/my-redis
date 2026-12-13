@@ -159,6 +159,8 @@ impl Database {
 
                     entry.value = Value::String(num.to_string().into_bytes());
 
+                    self.mark_modified(key);
+
                     Ok(num)
                 }
                 Value::List(_) => Err(DatabaseError::WrongType),
@@ -211,6 +213,8 @@ impl Database {
         if list.is_empty() {
             self.entries.remove(key);
         }
+
+        self.mark_modified(key);
 
         Ok(Some(items))
     }
@@ -286,6 +290,8 @@ impl Database {
 
         let len = list.len();
 
+        self.mark_modified(&key);
+
         if self.waiters.contains_key(&key) {
             self.pending_waiter_keys.push(key);
         }
@@ -307,6 +313,7 @@ impl Database {
 
         if expired {
             self.entries.remove(key);
+            self.mark_modified(key);
         }
     }
 }
