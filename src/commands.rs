@@ -245,19 +245,17 @@ fn watch(
         return Err(CommandError::WatchInsideMulti);
     };
 
-    let mut db = store.lock().unwrap();
-
-    db.remove_if_expired(&key);
-    client.watched_keys.insert(key.clone());
-
-    let dirty = Arc::clone(&client.dirty);
-    db.register_watcher(key, client.id, dirty);
-
+    let mut keys = vec![key];
     for arg in args {
         let RespValue::BulkString(key) = arg else {
             return Err(CommandError::WrongNumberOfArguments);
         };
 
+        keys.push(key);
+    }
+
+    let mut db = store.lock().unwrap();
+    for key in keys {
         db.remove_if_expired(&key);
         client.watched_keys.insert(key.clone());
 
