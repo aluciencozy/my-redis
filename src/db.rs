@@ -67,11 +67,10 @@ impl Database {
         client_id: u64,
         dirty: Arc<AtomicBool>,
     ) {
-        let id_to_dirty = self.watched_keys.entry(key).or_default();
-
-        if id_to_dirty.contains_key(&client_id) {
-            id_to_dirty.insert(client_id, dirty);
-        }
+        self.watched_keys
+            .entry(key)
+            .or_default()
+            .insert(client_id, dirty);
     }
 
     pub(super) fn register_waiter(&mut self, key: Vec<u8>, sender: oneshot::Sender<Vec<u8>>) {
