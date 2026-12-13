@@ -7,7 +7,7 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::db::{self, Database, DatabaseError, ListEnd};
+use crate::db::{Database, DatabaseError, ListEnd};
 use crate::resp::RespValue;
 
 use crate::Store;
@@ -218,13 +218,16 @@ fn watch(
         return Err(CommandError::WatchInsideMulti);
     };
 
+    let mut db = store.lock().unwrap();
+
+    if db.remove_if_expired(&key) {
+        return Ok(RespValue::SimpleString(b"OK".to_vec()));
+    }
+
     client.watched_keys.insert(key.clone());
 
     let dirty = Arc::clone(&client.dirty);
-    store
-        .lock()
-        .unwrap()
-        .register_watcher(key, client.id, dirty);
+    db.register_watcher(key, client.id, dirty);
 
     Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
@@ -264,6 +267,10 @@ fn exec(
     let mut replies = Vec::with_capacity(queue.len());
 
     let mut db = store.lock().unwrap();
+
+    for key in &client.watched_keys {
+        db.remove_if_expired(key);
+    }
 
     let dirty = client.dirty.load(Ordering::Relaxed);
 

@@ -318,17 +318,22 @@ impl Database {
         self.entries.is_empty()
     }
 
-    fn remove_if_expired(&mut self, key: &[u8]) {
-        let expired = self.entries.get(key).is_some_and(|entry| {
+    fn is_expired(&self, key: &[u8]) -> bool {
+        self.entries.get(key).is_some_and(|entry| {
             entry
                 .expires_at
                 .is_some_and(|expiry| Instant::now() >= expiry)
-        });
+        })
+    }
 
-        if expired {
+    pub(super) fn remove_if_expired(&mut self, key: &[u8]) -> bool {
+        if self.is_expired(key) {
             self.entries.remove(key);
             self.mark_modified(key);
+            return true;
         }
+
+        false
     }
 }
 
