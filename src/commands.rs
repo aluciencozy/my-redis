@@ -201,17 +201,26 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
     }
 }
 
-fn info(mut args: CommandArgs) -> Result<RespValue, CommandError> {
-    match args.next() {
-        Some(RespValue::BulkString(arg)) => match arg.as_slice() {
-            a if a.eq_ignore_ascii_case(b"replication") => {
-                Ok(RespValue::BulkString(b"role:master".to_vec()))
-            }
-            _ => Err(CommandError::UnsupportedCommand),
-        },
-        Some(_) => Err(CommandError::WrongType),
-        // handle no argument later
-        None => Err(CommandError::WrongNumberOfArguments),
+fn info(args: CommandArgs) -> Result<RespValue, CommandError> {
+    if args.as_slice().is_empty() {
+        // handle no arguments later
+        return Err(CommandError::WrongNumberOfArguments);
+    }
+
+    let mut replication_requested = false;
+
+    for arg in args {
+        let RespValue::BulkString(section) = arg else {
+            return Err(CommandError::WrongType);
+        };
+
+        replication_requested |= section.eq_ignore_ascii_case(b"replication");
+    }
+
+    if replication_requested {
+        Ok(RespValue::BulkString(b"role:master".to_vec()))
+    } else {
+        Err(CommandError::UnsupportedCommand)
     }
 }
 
@@ -1296,6 +1305,16 @@ mod tests {
         assert_eq!(
             second.await.unwrap(),
             RespValue::Array(vec![bulk(b"jobs"), bulk(b"work")])
+        );
+    }
+
+    #[tokio::test]
+    async fn info_returns_replication_among_multiple_sections() {
+        let store = Store::default();
+
+        assert_eq!(
+            run(&store, &[b"INFO", b"server", b"RePlIcAtIoN", b"memory"]).await,
+            Ok(bulk(b"role:master"))
         );
     }
 
