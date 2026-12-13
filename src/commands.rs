@@ -140,14 +140,14 @@ pub(super) async fn command_reply(
         return watch(command.args, store, client);
     }
 
-    if command.name.eq_ignore_ascii_case(b"UNWATCH") {
-        return unwatch(command.args, &mut store.lock().unwrap(), client);
-    }
-
     if let Some(queue) = client.transaction.as_mut() {
         queue.push(command);
 
         return Ok(RespValue::SimpleString(b"QUEUED".to_vec()));
+    }
+
+    if command.name.eq_ignore_ascii_case(b"UNWATCH") {
+        return unwatch(command.args, &mut store.lock().unwrap(), client);
     }
 
     execute_with_store(command, store).await
@@ -184,6 +184,7 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
     let Command { name, args } = command;
 
     match name.as_slice() {
+        c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
         c if c.eq_ignore_ascii_case(b"BLPOP") => blpop_nowait(args, db),
         c if c.eq_ignore_ascii_case(b"LPOP") => lpop(args, db),
@@ -207,6 +208,14 @@ fn clear_watch_state(db: &mut Database, client: &mut ClientState) {
     client.watched_keys.clear();
 
     client.dirty.store(false, Ordering::Relaxed);
+}
+
+fn unwatch_in_transaction(mut args: CommandArgs) -> Result<RespValue, CommandError> {
+    let None = args.next() else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
 
 fn unwatch(
