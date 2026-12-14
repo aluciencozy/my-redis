@@ -188,7 +188,7 @@ fn dispatch_command(
     let Command { name, args } = command;
 
     match name.as_slice() {
-        c if c.eq_ignore_ascii_case(b"INFO") => info(args, &state),
+        c if c.eq_ignore_ascii_case(b"INFO") => info(args, state),
         c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
         c if c.eq_ignore_ascii_case(b"BLPOP") => blpop_nowait(args, db),
