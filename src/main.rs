@@ -6,10 +6,12 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::commands::{ClientState, clear_watch_state};
 use crate::db::Database;
+use crate::replication::handshake;
 use crate::resp::{HandlerError, RespHandler};
 
 mod commands;
 mod db;
+mod replication;
 mod resp;
 
 struct MasterAddress {
@@ -85,11 +87,6 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let address = SocketAddr::from(([127, 0, 0, 1], config.port));
-    let listener = TcpListener::bind(address)
-        .await
-        .with_context(|| format!("failed to listen on {address}"))?;
-
     let state = Arc::new(ServerState {
         db: Mutex::new(Database::new()),
         config,
@@ -98,6 +95,16 @@ async fn main() -> anyhow::Result<()> {
             offset: 0,
         }),
     });
+
+    let address = SocketAddr::from(([127, 0, 0, 1], state.config.port));
+    let listener = TcpListener::bind(address)
+        .await
+        .with_context(|| format!("failed to listen on {address}"))?;
+
+    // if replica, perform handshake to establish master slave relation
+    if let Some(master) = &state.config.replicaof {
+        let _ = handshake(master).await;
+    }
 
     loop {
         let (socket, _) = listener
