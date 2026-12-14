@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use crate::db::{Database, DatabaseError, ListEnd};
 use crate::resp::RespValue;
 
-use crate::Store;
+use crate::{Config, Store};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum CommandError {
@@ -121,11 +121,12 @@ pub(super) async fn command_reply(
     request: RespValue,
     store: &Store,
     client: &mut ClientState,
+    config: &Arc<Config>,
 ) -> Result<RespValue, CommandError> {
     let command = parse_command(request)?;
 
     if command.name.eq_ignore_ascii_case(b"EXEC") {
-        return exec(command.args, store, client);
+        return exec(command.args, store, client, config);
     }
 
     if command.name.eq_ignore_ascii_case(b"MULTI") {
@@ -150,7 +151,7 @@ pub(super) async fn command_reply(
         return unwatch(command.args, &mut store.lock().unwrap(), client);
     }
 
-    execute_with_store(command, store).await
+    execute_with_store(command, store, config).await
 }
 
 fn parse_command(request: RespValue) -> Result<Command, CommandError> {
@@ -167,24 +168,32 @@ fn parse_command(request: RespValue) -> Result<Command, CommandError> {
     Ok(Command { name, args })
 }
 
-async fn execute_with_store(command: Command, store: &Store) -> Result<RespValue, CommandError> {
+async fn execute_with_store(
+    command: Command,
+    store: &Store,
+    config: &Arc<Config>,
+) -> Result<RespValue, CommandError> {
     if command.name.eq_ignore_ascii_case(b"BLPOP") {
         return blpop(command.args, store).await;
     }
 
     let mut db = store.lock().unwrap();
 
-    let reply = execute_command(command, &mut db);
+    let reply = execute_command(command, &mut db, config);
     db.flush_pending_waiters();
 
     reply
 }
 
-fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, CommandError> {
+fn execute_command(
+    command: Command,
+    db: &mut Database,
+    config: &Arc<Config>,
+) -> Result<RespValue, CommandError> {
     let Command { name, args } = command;
 
     match name.as_slice() {
-        c if c.eq_ignore_ascii_case(b"INFO") => info(args),
+        c if c.eq_ignore_ascii_case(b"INFO") => info(args, config),
         c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
         c if c.eq_ignore_ascii_case(b"BLPOP") => blpop_nowait(args, db),
@@ -201,7 +210,7 @@ fn execute_command(command: Command, db: &mut Database) -> Result<RespValue, Com
     }
 }
 
-fn info(args: CommandArgs) -> Result<RespValue, CommandError> {
+fn info(args: CommandArgs, config: &Arc<Config>) -> Result<RespValue, CommandError> {
     if args.as_slice().is_empty() {
         // handle no arguments later
         return Err(CommandError::WrongNumberOfArguments);
@@ -218,7 +227,10 @@ fn info(args: CommandArgs) -> Result<RespValue, CommandError> {
     }
 
     if replication_requested {
-        Ok(RespValue::BulkString(b"role:master".to_vec()))
+        match &config.replicaof {
+            Some(_) => Ok(RespValue::BulkString(b"role:slave".to_vec())),
+            None => Ok(RespValue::BulkString(b"role:master".to_vec())),
+        }
     } else {
         Err(CommandError::UnsupportedCommand)
     }
@@ -314,6 +326,7 @@ fn exec(
     mut args: CommandArgs,
     store: &Store,
     client: &mut ClientState,
+    config: &Arc<Config>,
 ) -> Result<RespValue, CommandError> {
     if args.next().is_some() {
         return Err(CommandError::WrongNumberOfArguments);
@@ -340,7 +353,7 @@ fn exec(
     }
 
     for command in queue {
-        let reply = match execute_command(command, &mut db) {
+        let reply = match execute_command(command, &mut db, config) {
             Ok(reply) => reply,
             Err(error) => error.into_reply(),
         };
