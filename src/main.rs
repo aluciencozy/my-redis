@@ -31,6 +31,12 @@ impl Default for Config {
     }
 }
 
+#[derive(Default)]
+struct ServerState {
+    db: Mutex<Database>,
+    config: Config,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
@@ -79,8 +85,10 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to listen on {address}"))?;
 
-    let store = Arc::new(Mutex::new(Database::new()));
-    let config = Arc::new(config);
+    let state = Arc::new(ServerState {
+        db: Mutex::new(Database::new()),
+        config,
+    });
 
     loop {
         let (socket, _) = listener
@@ -88,40 +96,34 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("failed to accept a connection")?;
 
-        let store = Arc::clone(&store);
-        let config = Arc::clone(&config);
+        let state = Arc::clone(&state);
 
         tokio::spawn(async move {
-            if let Err(err) = handle_connection(socket, store, config).await {
+            if let Err(err) = handle_connection(socket, &state).await {
                 eprintln!("connection error: {err}");
             }
         });
     }
 }
 
-async fn handle_connection(
-    stream: TcpStream,
-    store: Arc<Mutex<Database>>,
-    config: Arc<Config>,
-) -> Result<(), HandlerError> {
+async fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<(), HandlerError> {
     let mut handler = RespHandler::new(stream);
     let mut client = ClientState::new();
 
-    let result = connection_loop(&mut client, &store, &mut handler, &config).await;
+    let result = connection_loop(&mut client, state, &mut handler).await;
 
-    clear_watch_state(&mut store.lock().unwrap(), &mut client);
+    clear_watch_state(&mut state.db.lock().unwrap(), &mut client);
 
     result
 }
 
 async fn connection_loop(
     client: &mut ClientState,
-    store: &Mutex<Database>,
+    state: &ServerState,
     handler: &mut RespHandler,
-    config: &Config,
 ) -> Result<(), HandlerError> {
     while let Some(request) = handler.read_value().await? {
-        let reply = match commands::command_reply(request, store, client, config).await {
+        let reply = match commands::command_reply(request, state, client).await {
             Ok(reply) => reply,
             Err(error) => error.into_reply(),
         };

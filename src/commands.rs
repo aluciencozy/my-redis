@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use crate::db::{Database, DatabaseError, ListEnd};
 use crate::resp::RespValue;
 
-use crate::Config;
+use crate::{Config, ServerState};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum CommandError {
@@ -119,14 +119,13 @@ impl ClientState {
 
 pub(super) async fn command_reply(
     request: RespValue,
-    store: &Mutex<Database>,
+    state: &ServerState,
     client: &mut ClientState,
-    config: &Config,
 ) -> Result<RespValue, CommandError> {
     let command = parse_command(request)?;
 
     if command.name.eq_ignore_ascii_case(b"EXEC") {
-        return exec(command.args, store, client, config);
+        return exec(command.args, &state.db, client, &state.config);
     }
 
     if command.name.eq_ignore_ascii_case(b"MULTI") {
@@ -134,11 +133,11 @@ pub(super) async fn command_reply(
     }
 
     if command.name.eq_ignore_ascii_case(b"DISCARD") {
-        return discard(command.args, &mut store.lock().unwrap(), client);
+        return discard(command.args, &mut state.db.lock().unwrap(), client);
     }
 
     if command.name.eq_ignore_ascii_case(b"WATCH") {
-        return watch(command.args, store, client);
+        return watch(command.args, &state.db, client);
     }
 
     if let Some(queue) = client.transaction.as_mut() {
@@ -148,10 +147,10 @@ pub(super) async fn command_reply(
     }
 
     if command.name.eq_ignore_ascii_case(b"UNWATCH") {
-        return unwatch(command.args, &mut store.lock().unwrap(), client);
+        return unwatch(command.args, &mut state.db.lock().unwrap(), client);
     }
 
-    execute_with_store(command, store, config).await
+    execute_with_state(command, state).await
 }
 
 fn parse_command(request: RespValue) -> Result<Command, CommandError> {
@@ -168,18 +167,17 @@ fn parse_command(request: RespValue) -> Result<Command, CommandError> {
     Ok(Command { name, args })
 }
 
-async fn execute_with_store(
+async fn execute_with_state(
     command: Command,
-    store: &Mutex<Database>,
-    config: &Config,
+    state: &ServerState,
 ) -> Result<RespValue, CommandError> {
     if command.name.eq_ignore_ascii_case(b"BLPOP") {
-        return blpop(command.args, store).await;
+        return blpop(command.args, &state.db).await;
     }
 
-    let mut db = store.lock().unwrap();
+    let mut db = state.db.lock().unwrap();
 
-    let reply = execute_command(command, &mut db, config);
+    let reply = execute_command(command, &mut db, &state.config);
     db.flush_pending_waiters();
 
     reply
@@ -659,27 +657,27 @@ mod tests {
         RespValue::BulkString(bytes.to_vec())
     }
 
-    async fn run(store: &Mutex<Database>, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
-        run_with_client(store, &mut ClientState::new(), parts).await
+    async fn run(state: &ServerState, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
+        run_with_client(state, &mut ClientState::new(), parts).await
     }
 
     async fn run_with_client(
-        store: &Mutex<Database>,
+        state: &ServerState,
         client: &mut ClientState,
         parts: &[&[u8]],
     ) -> Result<RespValue, CommandError> {
         let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
-        command_reply(request, store, client, &Config::default()).await
+        command_reply(request, state, client).await
     }
 
-    async fn queue_transaction(store: &Mutex<Database>, commands: &[&[&[u8]]]) -> ClientState {
+    async fn queue_transaction(state: &ServerState, commands: &[&[&[u8]]]) -> ClientState {
         let mut client = ClientState::new();
-        run_with_client(store, &mut client, &[b"MULTI"])
+        run_with_client(state, &mut client, &[b"MULTI"])
             .await
             .unwrap();
         for command in commands {
             assert_eq!(
-                run_with_client(store, &mut client, command).await,
+                run_with_client(state, &mut client, command).await,
                 Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
             );
         }
@@ -688,35 +686,35 @@ mod tests {
 
     #[tokio::test]
     async fn watch_aborts_exec_for_all_watchers_without_running_queued_commands() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"SET", b"watched", b"old"]).await.unwrap();
+        let state = ServerState::default();
+        run(&state, &[b"SET", b"watched", b"old"]).await.unwrap();
         let mut first = ClientState::new();
         let mut second = ClientState::new();
 
         for client in [&mut first, &mut second] {
             assert_eq!(
-                run_with_client(&store, client, &[b"WATCH", b"watched"]).await,
+                run_with_client(&state, client, &[b"WATCH", b"watched"]).await,
                 Ok(RespValue::SimpleString(b"OK".to_vec()))
             );
-            run_with_client(&store, client, &[b"MULTI"]).await.unwrap();
+            run_with_client(&state, client, &[b"MULTI"]).await.unwrap();
             assert_eq!(
-                run_with_client(&store, client, &[b"SET", b"queued", b"value"]).await,
+                run_with_client(&state, client, &[b"SET", b"queued", b"value"]).await,
                 Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
             );
         }
-        run(&store, &[b"SET", b"watched", b"new"]).await.unwrap();
+        run(&state, &[b"SET", b"watched", b"new"]).await.unwrap();
         assert_eq!(
-            run_with_client(&store, &mut first, &[b"UNWATCH"]).await,
+            run_with_client(&state, &mut first, &[b"UNWATCH"]).await,
             Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
         );
 
         for client in [&mut first, &mut second] {
             assert_eq!(
-                run_with_client(&store, client, &[b"EXEC"]).await,
+                run_with_client(&state, client, &[b"EXEC"]).await,
                 Ok(RespValue::NullArray)
             );
             assert_eq!(
-                run(&store, &[b"GET", b"queued"]).await,
+                run(&state, &[b"GET", b"queued"]).await,
                 Ok(RespValue::NullBulkString)
             );
         }
@@ -724,10 +722,10 @@ mod tests {
 
     #[tokio::test]
     async fn watch_tracks_each_key_and_ignores_unrelated_changes() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
         let mut client = ClientState::new();
         for key in [b"first".as_slice(), b"second"] {
-            run(&store, &[b"SET", key, b"old"]).await.unwrap();
+            run(&state, &[b"SET", key, b"old"]).await.unwrap();
         }
 
         for (changed, expected) in [
@@ -738,19 +736,19 @@ mod tests {
             (b"first", RespValue::NullArray),
             (b"second", RespValue::NullArray),
         ] {
-            run_with_client(&store, &mut client, &[b"WATCH", b"first", b"second"])
+            run_with_client(&state, &mut client, &[b"WATCH", b"first", b"second"])
                 .await
                 .unwrap();
-            run_with_client(&store, &mut client, &[b"MULTI"])
+            run_with_client(&state, &mut client, &[b"MULTI"])
                 .await
                 .unwrap();
-            run_with_client(&store, &mut client, &[b"ECHO", b"done"])
+            run_with_client(&state, &mut client, &[b"ECHO", b"done"])
                 .await
                 .unwrap();
-            run(&store, &[b"SET", changed, b"new"]).await.unwrap();
+            run(&state, &[b"SET", changed, b"new"]).await.unwrap();
 
             assert_eq!(
-                run_with_client(&store, &mut client, &[b"EXEC"]).await,
+                run_with_client(&state, &mut client, &[b"EXEC"]).await,
                 Ok(expected),
                 "changed key: {changed:?}"
             );
@@ -760,27 +758,27 @@ mod tests {
     #[tokio::test]
     async fn watch_detects_creation_of_missing_or_previously_expired_keys() {
         for was_expired in [false, true] {
-            let store = Mutex::new(Database::new());
+            let state = ServerState::default();
             let mut client = ClientState::new();
             if was_expired {
-                store.lock().unwrap().set_string(
+                state.db.lock().unwrap().set_string(
                     b"key".to_vec(),
                     b"old".to_vec(),
                     Some(Instant::now()),
                 );
             }
 
-            run_with_client(&store, &mut client, &[b"WATCH", b"key"])
+            run_with_client(&state, &mut client, &[b"WATCH", b"key"])
                 .await
                 .unwrap();
             assert!(!client.dirty.load(Ordering::Relaxed));
-            run_with_client(&store, &mut client, &[b"MULTI"])
+            run_with_client(&state, &mut client, &[b"MULTI"])
                 .await
                 .unwrap();
-            run(&store, &[b"SET", b"key", b"new"]).await.unwrap();
+            run(&state, &[b"SET", b"key", b"new"]).await.unwrap();
 
             assert_eq!(
-                run_with_client(&store, &mut client, &[b"EXEC"]).await,
+                run_with_client(&state, &mut client, &[b"EXEC"]).await,
                 Ok(RespValue::NullArray),
                 "previously expired: {was_expired}"
             );
@@ -789,63 +787,63 @@ mod tests {
 
     #[tokio::test]
     async fn exec_detects_expiration_of_a_watched_key_without_an_intervening_access() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
         let mut client = ClientState::new();
-        run(&store, &[b"SET", b"key", b"value"]).await.unwrap();
-        run_with_client(&store, &mut client, &[b"WATCH", b"key"])
+        run(&state, &[b"SET", b"key", b"value"]).await.unwrap();
+        run_with_client(&state, &mut client, &[b"WATCH", b"key"])
             .await
             .unwrap();
-        run_with_client(&store, &mut client, &[b"MULTI"])
+        run_with_client(&state, &mut client, &[b"MULTI"])
             .await
             .unwrap();
 
         // Make the deadline due without looking up the key or notifying its watchers.
-        store.lock().unwrap().expire_now(b"key");
+        state.db.lock().unwrap().expire_now(b"key");
 
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"EXEC"]).await,
+            run_with_client(&state, &mut client, &[b"EXEC"]).await,
             Ok(RespValue::NullArray)
         );
     }
 
     #[tokio::test]
     async fn failed_and_no_op_mutations_do_not_invalidate_watches() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
         let mut client = ClientState::new();
-        run(&store, &[b"SET", b"string", b"value"]).await.unwrap();
-        run(&store, &[b"RPUSH", b"list", b"item"]).await.unwrap();
+        run(&state, &[b"SET", b"string", b"value"]).await.unwrap();
+        run(&state, &[b"RPUSH", b"list", b"item"]).await.unwrap();
         run_with_client(
-            &store,
+            &state,
             &mut client,
             &[b"WATCH", b"string", b"list", b"missing"],
         )
         .await
         .unwrap();
-        run_with_client(&store, &mut client, &[b"MULTI"])
+        run_with_client(&state, &mut client, &[b"MULTI"])
             .await
             .unwrap();
-        run_with_client(&store, &mut client, &[b"LLEN", b"list"])
+        run_with_client(&state, &mut client, &[b"LLEN", b"list"])
             .await
             .unwrap();
 
         assert_eq!(
-            run(&store, &[b"INCR", b"string"]).await,
+            run(&state, &[b"INCR", b"string"]).await,
             Err(CommandError::InvalidInteger)
         );
         assert_eq!(
-            run(&store, &[b"LPUSH", b"string", b"item"]).await,
+            run(&state, &[b"LPUSH", b"string", b"item"]).await,
             Err(CommandError::WrongType)
         );
         assert_eq!(
-            run(&store, &[b"LPOP", b"list", b"0"]).await,
+            run(&state, &[b"LPOP", b"list", b"0"]).await,
             Ok(RespValue::Array(vec![]))
         );
         assert_eq!(
-            run(&store, &[b"LPOP", b"missing"]).await,
+            run(&state, &[b"LPOP", b"missing"]).await,
             Ok(RespValue::NullBulkString)
         );
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"EXEC"]).await,
+            run_with_client(&state, &mut client, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![RespValue::Integer(1)]))
         );
     }
@@ -858,29 +856,29 @@ mod tests {
             (b"DISCARD", true, RespValue::SimpleString(b"OK".to_vec())),
             (b"UNWATCH", true, RespValue::SimpleString(b"OK".to_vec())),
         ] {
-            let store = Mutex::new(Database::new());
+            let state = ServerState::default();
             let mut client = ClientState::new();
-            run_with_client(&store, &mut client, &[b"WATCH", b"first", b"second"])
+            run_with_client(&state, &mut client, &[b"WATCH", b"first", b"second"])
                 .await
                 .unwrap();
             if command != b"UNWATCH" {
-                run_with_client(&store, &mut client, &[b"MULTI"])
+                run_with_client(&state, &mut client, &[b"MULTI"])
                     .await
                     .unwrap();
             }
             if dirty {
-                run(&store, &[b"SET", b"first", b"value"]).await.unwrap();
+                run(&state, &[b"SET", b"first", b"value"]).await.unwrap();
             }
             assert_eq!(client.dirty.load(Ordering::Relaxed), dirty);
 
             assert_eq!(
-                run_with_client(&store, &mut client, &[command]).await,
+                run_with_client(&state, &mut client, &[command]).await,
                 Ok(expected),
                 "command: {command:?}, initially dirty: {dirty}"
             );
             assert!(client.watched_keys.is_empty());
             assert!(!client.dirty.load(Ordering::Relaxed));
-            let db = store.lock().unwrap();
+            let db = state.db.lock().unwrap();
             assert_eq!(db.watcher_count(b"first"), 0);
             assert_eq!(db.watcher_count(b"second"), 0);
         }
@@ -891,12 +889,12 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
 
-        let store = Arc::new(Mutex::new(Database::new()));
+        let state = Arc::new(ServerState::default());
         let mut remaining = ClientState::new();
-        run_with_client(&store, &mut remaining, &[b"WATCH", b"shared"])
+        run_with_client(&state, &mut remaining, &[b"WATCH", b"shared"])
             .await
             .unwrap();
-        run_with_client(&store, &mut remaining, &[b"MULTI"])
+        run_with_client(&state, &mut remaining, &[b"MULTI"])
             .await
             .unwrap();
 
@@ -905,11 +903,10 @@ mod tests {
             .await
             .unwrap();
         let (server_socket, _) = listener.accept().await.unwrap();
-        let connection = tokio::spawn(crate::handle_connection(
-            server_socket,
-            store.clone(),
-            Arc::new(Config::default()),
-        ));
+        let connection_state = Arc::clone(&state);
+        let connection = tokio::spawn(async move {
+            crate::handle_connection(server_socket, &connection_state).await
+        });
 
         let watch = RespValue::Array(vec![bulk(b"WATCH"), bulk(b"shared"), bulk(b"private")]);
         timeout(Duration::from_secs(1), async {
@@ -920,8 +917,8 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(store.lock().unwrap().watcher_count(b"shared"), 2);
-        assert_eq!(store.lock().unwrap().watcher_count(b"private"), 1);
+        assert_eq!(state.db.lock().unwrap().watcher_count(b"shared"), 2);
+        assert_eq!(state.db.lock().unwrap().watcher_count(b"private"), 1);
 
         drop(socket);
         timeout(Duration::from_secs(1), connection)
@@ -929,59 +926,59 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(store.lock().unwrap().watcher_count(b"shared"), 1);
-        assert_eq!(store.lock().unwrap().watcher_count(b"private"), 0);
+        assert_eq!(state.db.lock().unwrap().watcher_count(b"shared"), 1);
+        assert_eq!(state.db.lock().unwrap().watcher_count(b"private"), 0);
 
-        run(&store, &[b"SET", b"shared", b"value"]).await.unwrap();
+        run(&state, &[b"SET", b"shared", b"value"]).await.unwrap();
         assert_eq!(
-            run_with_client(&store, &mut remaining, &[b"EXEC"]).await,
+            run_with_client(&state, &mut remaining, &[b"EXEC"]).await,
             Ok(RespValue::NullArray)
         );
     }
 
     #[tokio::test]
     async fn exec_runs_queued_commands_in_order() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
         let mut client = ClientState::new();
 
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"MULTI"]).await,
+            run_with_client(&state, &mut client, &[b"MULTI"]).await,
             Ok(RespValue::SimpleString(b"OK".to_vec()))
         );
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"SET", b"key", b"5"]).await,
+            run_with_client(&state, &mut client, &[b"SET", b"key", b"5"]).await,
             Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
         );
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"INCR", b"key"]).await,
+            run_with_client(&state, &mut client, &[b"INCR", b"key"]).await,
             Ok(RespValue::SimpleString(b"QUEUED".to_vec()))
         );
         assert_eq!(
-            run(&store, &[b"GET", b"key"]).await,
+            run(&state, &[b"GET", b"key"]).await,
             Ok(RespValue::NullBulkString)
         );
 
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"EXEC"]).await,
+            run_with_client(&state, &mut client, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![
                 RespValue::SimpleString(b"OK".to_vec()),
                 RespValue::Integer(6),
             ]))
         );
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"GET", b"key"]).await,
+            run_with_client(&state, &mut client, &[b"GET", b"key"]).await,
             Ok(bulk(b"6"))
         );
     }
 
     #[tokio::test]
     async fn exec_returns_a_command_error_and_runs_the_remaining_commands() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"SET", b"key", b"hello"]).await.unwrap();
-        let mut client = queue_transaction(&store, &[&[b"INCR", b"key"], &[b"GET", b"key"]]).await;
+        let state = ServerState::default();
+        run(&state, &[b"SET", b"key", b"hello"]).await.unwrap();
+        let mut client = queue_transaction(&state, &[&[b"INCR", b"key"], &[b"GET", b"key"]]).await;
 
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"EXEC"]).await,
+            run_with_client(&state, &mut client, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![
                 RespValue::Error(b"ERR value is not an integer or out of range".to_vec()),
                 bulk(b"hello"),
@@ -991,39 +988,39 @@ mod tests {
 
     #[tokio::test]
     async fn clients_keep_independent_transaction_queues() {
-        let store = Mutex::new(Database::new());
-        let mut first = queue_transaction(&store, &[&[b"SET", b"first", b"one"]]).await;
-        let mut second = queue_transaction(&store, &[&[b"SET", b"second", b"two"]]).await;
+        let state = ServerState::default();
+        let mut first = queue_transaction(&state, &[&[b"SET", b"first", b"one"]]).await;
+        let mut second = queue_transaction(&state, &[&[b"SET", b"second", b"two"]]).await;
 
         assert_eq!(
-            run_with_client(&store, &mut first, &[b"EXEC"]).await,
+            run_with_client(&state, &mut first, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![RespValue::SimpleString(
                 b"OK".to_vec()
             )]))
         );
-        assert_eq!(run(&store, &[b"GET", b"first"]).await, Ok(bulk(b"one")));
+        assert_eq!(run(&state, &[b"GET", b"first"]).await, Ok(bulk(b"one")));
         assert_eq!(
-            run(&store, &[b"GET", b"second"]).await,
+            run(&state, &[b"GET", b"second"]).await,
             Ok(RespValue::NullBulkString)
         );
 
         assert_eq!(
-            run_with_client(&store, &mut second, &[b"EXEC"]).await,
+            run_with_client(&state, &mut second, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![RespValue::SimpleString(
                 b"OK".to_vec()
             )]))
         );
-        assert_eq!(run(&store, &[b"GET", b"second"]).await, Ok(bulk(b"two")));
+        assert_eq!(run(&state, &[b"GET", b"second"]).await, Ok(bulk(b"two")));
     }
 
     #[tokio::test(start_paused = true)]
     async fn exec_blpop_returns_immediately_for_a_missing_key() {
-        let store = Mutex::new(Database::new());
-        let mut client = queue_transaction(&store, &[&[b"BLPOP", b"jobs", b"0"]]).await;
+        let state = ServerState::default();
+        let mut client = queue_transaction(&state, &[&[b"BLPOP", b"jobs", b"0"]]).await;
 
         let reply = timeout(
             Duration::from_secs(1),
-            run_with_client(&store, &mut client, &[b"EXEC"]),
+            run_with_client(&state, &mut client, &[b"EXEC"]),
         )
         .await
         .expect("EXEC must not wait for a push");
@@ -1033,38 +1030,38 @@ mod tests {
 
     #[tokio::test]
     async fn exec_blpop_pops_an_existing_item() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
-        let mut client = queue_transaction(&store, &[&[b"BLPOP", b"jobs", b"0"]]).await;
+        let state = ServerState::default();
+        run(&state, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
+        let mut client = queue_transaction(&state, &[&[b"BLPOP", b"jobs", b"0"]]).await;
 
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"EXEC"]).await,
+            run_with_client(&state, &mut client, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![RespValue::Array(vec![
                 bulk(b"jobs"),
                 bulk(b"work")
             ])]))
         );
         assert_eq!(
-            run(&store, &[b"LLEN", b"jobs"]).await,
+            run(&state, &[b"LLEN", b"jobs"]).await,
             Ok(RespValue::Integer(0))
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_execs_return_separate_runs_of_increments() {
-        let store = Arc::new(Mutex::new(Database::new()));
+        let state = Arc::new(ServerState::default());
         let incr: &[&[u8]] = &[b"INCR", b"counter"];
         let commands = [incr; 64];
-        let first = queue_transaction(&store, &commands).await;
-        let second = queue_transaction(&store, &commands).await;
+        let first = queue_transaction(&state, &commands).await;
+        let second = queue_transaction(&state, &commands).await;
         let start = std::sync::Arc::new(tokio::sync::Barrier::new(2));
 
         let spawn_exec = |mut client: ClientState| {
-            let store = store.clone();
+            let state = state.clone();
             let start = start.clone();
             tokio::spawn(async move {
                 start.wait().await;
-                run_with_client(&store, &mut client, &[b"EXEC"])
+                run_with_client(&state, &mut client, &[b"EXEC"])
                     .await
                     .unwrap()
             })
@@ -1084,13 +1081,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn exec_serves_blocked_clients_after_running_all_commands() {
-        let store = Mutex::new(Database::new());
-        let blocked = run(&store, &[b"BLPOP", b"jobs", b"0"]);
+        let state = ServerState::default();
+        let blocked = run(&state, &[b"BLPOP", b"jobs", b"0"]);
         tokio::pin!(blocked);
         assert_waiting(blocked.as_mut()).await;
 
         let mut client = queue_transaction(
-            &store,
+            &state,
             &[
                 &[b"RPUSH", b"jobs", b"a"],
                 &[b"LPOP", b"jobs"],
@@ -1100,7 +1097,7 @@ mod tests {
         .await;
 
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"EXEC"]).await,
+            run_with_client(&state, &mut client, &[b"EXEC"]).await,
             Ok(RespValue::Array(vec![
                 RespValue::Integer(1),
                 bulk(b"a"),
@@ -1115,65 +1112,65 @@ mod tests {
 
     #[tokio::test]
     async fn discard_drops_queued_commands_and_ends_the_transaction() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
         let mut client = ClientState::new();
-        run_with_client(&store, &mut client, &[b"MULTI"])
+        run_with_client(&state, &mut client, &[b"MULTI"])
             .await
             .unwrap();
-        run_with_client(&store, &mut client, &[b"SET", b"key", b"value"])
+        run_with_client(&state, &mut client, &[b"SET", b"key", b"value"])
             .await
             .unwrap();
 
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"DISCARD"]).await,
+            run_with_client(&state, &mut client, &[b"DISCARD"]).await,
             Ok(RespValue::SimpleString(b"OK".to_vec()))
         );
         assert_eq!(
-            run_with_client(&store, &mut client, &[b"GET", b"key"]).await,
+            run_with_client(&state, &mut client, &[b"GET", b"key"]).await,
             Ok(RespValue::NullBulkString)
         );
     }
 
     #[tokio::test]
     async fn exec_and_discard_require_an_active_transaction() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
 
         assert_eq!(
-            run(&store, &[b"EXEC"]).await,
+            run(&state, &[b"EXEC"]).await,
             Err(CommandError::ExecWithoutMulti)
         );
         assert_eq!(
-            run(&store, &[b"DISCARD"]).await,
+            run(&state, &[b"DISCARD"]).await,
             Err(CommandError::DiscardWithoutMulti)
         );
     }
 
     #[tokio::test]
     async fn incr_creates_a_missing_key_with_value_one() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
 
         assert_eq!(
-            run(&store, &[b"INCR", b"key"]).await,
+            run(&state, &[b"INCR", b"key"]).await,
             Ok(RespValue::Integer(1))
         );
-        assert_eq!(run(&store, &[b"GET", b"key"]).await, Ok(bulk(b"1")));
+        assert_eq!(run(&state, &[b"GET", b"key"]).await, Ok(bulk(b"1")));
     }
 
     #[tokio::test]
     async fn incr_updates_positive_and_negative_integers() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
 
         for (initial, expected) in [("5", 6), ("-5", -4)] {
-            run(&store, &[b"SET", b"key", initial.as_bytes()])
+            run(&state, &[b"SET", b"key", initial.as_bytes()])
                 .await
                 .unwrap();
 
             assert_eq!(
-                run(&store, &[b"INCR", b"key"]).await,
+                run(&state, &[b"INCR", b"key"]).await,
                 Ok(RespValue::Integer(expected))
             );
             assert_eq!(
-                run(&store, &[b"GET", b"key"]).await,
+                run(&state, &[b"GET", b"key"]).await,
                 Ok(bulk(expected.to_string().as_bytes()))
             );
         }
@@ -1181,59 +1178,60 @@ mod tests {
 
     #[tokio::test]
     async fn incr_rejects_a_nonnumeric_value_without_changing_it() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"SET", b"key", b"hello"]).await.unwrap();
+        let state = ServerState::default();
+        run(&state, &[b"SET", b"key", b"hello"]).await.unwrap();
 
         assert_eq!(
-            run(&store, &[b"INCR", b"key"]).await,
+            run(&state, &[b"INCR", b"key"]).await,
             Err(CommandError::InvalidInteger)
         );
-        assert_eq!(run(&store, &[b"GET", b"key"]).await, Ok(bulk(b"hello")));
+        assert_eq!(run(&state, &[b"GET", b"key"]).await, Ok(bulk(b"hello")));
     }
 
     #[tokio::test]
     async fn incr_rejects_overflow_without_changing_the_value() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
         let max = i64::MAX.to_string();
-        run(&store, &[b"SET", b"key", max.as_bytes()])
+        run(&state, &[b"SET", b"key", max.as_bytes()])
             .await
             .unwrap();
 
         assert_eq!(
-            run(&store, &[b"INCR", b"key"]).await,
+            run(&state, &[b"INCR", b"key"]).await,
             Err(CommandError::IntegerOverflow)
         );
         assert_eq!(
-            run(&store, &[b"GET", b"key"]).await,
+            run(&state, &[b"GET", b"key"]).await,
             Ok(bulk(max.as_bytes()))
         );
     }
 
     #[tokio::test]
     async fn incr_returns_wrong_type_for_a_list() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"RPUSH", b"key", b"5"]).await.unwrap();
+        let state = ServerState::default();
+        run(&state, &[b"RPUSH", b"key", b"5"]).await.unwrap();
 
         assert_eq!(
-            run(&store, &[b"INCR", b"key"]).await,
+            run(&state, &[b"INCR", b"key"]).await,
             Err(CommandError::WrongType)
         );
-        assert_eq!(run(&store, &[b"LPOP", b"key"]).await, Ok(bulk(b"5")));
+        assert_eq!(run(&state, &[b"LPOP", b"key"]).await, Ok(bulk(b"5")));
     }
 
     #[tokio::test]
     async fn incr_replaces_an_expired_key_with_value_one() {
-        let store = Mutex::new(Database::new());
-        store
+        let state = ServerState::default();
+        state
+            .db
             .lock()
             .unwrap()
             .set_string(b"key".to_vec(), b"5".to_vec(), Some(Instant::now()));
 
         assert_eq!(
-            run(&store, &[b"INCR", b"key"]).await,
+            run(&state, &[b"INCR", b"key"]).await,
             Ok(RespValue::Integer(1))
         );
-        assert_eq!(run(&store, &[b"GET", b"key"]).await, Ok(bulk(b"1")));
+        assert_eq!(run(&state, &[b"GET", b"key"]).await, Ok(bulk(b"1")));
     }
 
     async fn assert_waiting(reply: impl std::future::Future) {
@@ -1247,11 +1245,11 @@ mod tests {
 
     #[tokio::test]
     async fn blpop_rejects_negative_and_nonfinite_timeouts() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
 
         for seconds in [b"-1".as_slice(), b"NaN", b"inf"] {
             assert_eq!(
-                run(&store, &[b"BLPOP", b"jobs", seconds]).await,
+                run(&state, &[b"BLPOP", b"jobs", seconds]).await,
                 Err(CommandError::InvalidTimeout)
             );
         }
@@ -1259,15 +1257,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn blpop_with_zero_timeout_waits_for_a_push() {
-        let store = Mutex::new(Database::new());
-        let reply = run(&store, &[b"BLPOP", b"jobs", b"0"]);
+        let state = ServerState::default();
+        let reply = run(&state, &[b"BLPOP", b"jobs", b"0"]);
         tokio::pin!(reply);
 
         assert_waiting(reply.as_mut()).await;
         tokio::time::advance(Duration::from_secs(5)).await;
         assert_waiting(reply.as_mut()).await;
 
-        run(&store, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
+        run(&state, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
         assert_eq!(
             timeout(Duration::from_secs(1), reply)
                 .await
@@ -1279,13 +1277,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn blpop_times_out_after_half_a_second_and_leaves_later_push_available() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
         let start = tokio::time::Instant::now();
 
         assert_eq!(
             timeout(
                 Duration::from_millis(600),
-                run(&store, &[b"BLPOP", b"jobs", b"0.5"])
+                run(&state, &[b"BLPOP", b"jobs", b"0.5"])
             )
             .await
             .unwrap()
@@ -1294,18 +1292,18 @@ mod tests {
         );
         assert!(start.elapsed() >= Duration::from_millis(500));
 
-        run(&store, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
+        run(&state, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
         assert_eq!(
-            run(&store, &[b"LPOP", b"jobs"]).await.unwrap(),
+            run(&state, &[b"LPOP", b"jobs"]).await.unwrap(),
             bulk(b"work")
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn blpop_delivers_to_next_waiter_after_first_times_out() {
-        let store = Mutex::new(Database::new());
-        let first = run(&store, &[b"BLPOP", b"jobs", b"0.1"]);
-        let second = run(&store, &[b"BLPOP", b"jobs", b"2"]);
+        let state = ServerState::default();
+        let first = run(&state, &[b"BLPOP", b"jobs", b"0.1"]);
+        let second = run(&state, &[b"BLPOP", b"jobs", b"2"]);
         tokio::pin!(first, second);
 
         assert_waiting(first.as_mut()).await;
@@ -1318,7 +1316,7 @@ mod tests {
             RespValue::NullArray
         );
 
-        run(&store, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
+        run(&state, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
         assert_eq!(
             second.await.unwrap(),
             RespValue::Array(vec![bulk(b"jobs"), bulk(b"work")])
@@ -1327,52 +1325,52 @@ mod tests {
 
     #[tokio::test]
     async fn info_returns_replication_among_multiple_sections() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
 
         assert_eq!(
-            run(&store, &[b"INFO", b"server", b"RePlIcAtIoN", b"memory"]).await,
+            run(&state, &[b"INFO", b"server", b"RePlIcAtIoN", b"memory"]).await,
             Ok(bulk(b"role:master"))
         );
     }
 
     #[tokio::test]
     async fn ping_accepts_mixed_case_and_returns_pong() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
 
         assert_eq!(
-            run(&store, &[b"PiNg"]).await.unwrap(),
+            run(&state, &[b"PiNg"]).await.unwrap(),
             RespValue::SimpleString(b"PONG".to_vec())
         );
     }
 
     #[tokio::test]
     async fn echo_preserves_binary_bytes() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
 
         assert_eq!(
-            run(&store, &[b"ECHO", b"\xff\r\n"]).await.unwrap(),
+            run(&state, &[b"ECHO", b"\xff\r\n"]).await.unwrap(),
             bulk(b"\xff\r\n")
         );
     }
 
     #[tokio::test]
     async fn set_stores_bytes_that_get_returns() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
 
         assert_eq!(
-            run(&store, &[b"SET", b"key", b"\xff\0"]).await.unwrap(),
+            run(&state, &[b"SET", b"key", b"\xff\0"]).await.unwrap(),
             RespValue::SimpleString(b"OK".to_vec())
         );
         assert_eq!(
-            run(&store, &[b"GET", b"key"]).await.unwrap(),
+            run(&state, &[b"GET", b"key"]).await.unwrap(),
             bulk(b"\xff\0")
         );
     }
 
     #[tokio::test]
     async fn get_returns_null_for_missing_and_expired_keys() {
-        let store = Mutex::new(Database::new());
-        store.lock().unwrap().set_string(
+        let state = ServerState::default();
+        state.db.lock().unwrap().set_string(
             b"expired".to_vec(),
             b"old".to_vec(),
             Some(Instant::now()),
@@ -1380,27 +1378,28 @@ mod tests {
 
         for key in [b"missing", b"expired"] {
             assert_eq!(
-                run(&store, &[b"GET", key]).await.unwrap(),
+                run(&state, &[b"GET", key]).await.unwrap(),
                 RespValue::NullBulkString
             );
         }
-        assert!(store.lock().unwrap().is_empty());
+        assert!(state.db.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn lpush_creates_a_list_at_an_expired_string_key() {
-        let store = Mutex::new(Database::new());
-        store
+        let state = ServerState::default();
+        state
+            .db
             .lock()
             .unwrap()
             .set_string(b"key".to_vec(), b"old".to_vec(), Some(Instant::now()));
 
         assert_eq!(
-            run(&store, &[b"LPUSH", b"key", b"item"]).await.unwrap(),
+            run(&state, &[b"LPUSH", b"key", b"item"]).await.unwrap(),
             RespValue::Integer(1)
         );
         assert_eq!(
-            run(&store, &[b"LRANGE", b"key", b"0", b"-1"])
+            run(&state, &[b"LRANGE", b"key", b"0", b"-1"])
                 .await
                 .unwrap(),
             RespValue::Array(vec![bulk(b"item")])
@@ -1409,38 +1408,38 @@ mod tests {
 
     #[tokio::test]
     async fn set_with_zero_expiry_preserves_existing_value() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"SET", b"key", b"old"]).await.unwrap();
+        let state = ServerState::default();
+        run(&state, &[b"SET", b"key", b"old"]).await.unwrap();
 
         assert_eq!(
-            run(&store, &[b"SET", b"key", b"new", b"PX", b"0"]).await,
+            run(&state, &[b"SET", b"key", b"new", b"PX", b"0"]).await,
             Err(CommandError::InvalidExpireTime)
         );
-        assert_eq!(run(&store, &[b"GET", b"key"]).await.unwrap(), bulk(b"old"));
+        assert_eq!(run(&state, &[b"GET", b"key"]).await.unwrap(), bulk(b"old"));
     }
 
     #[tokio::test]
     async fn lpush_prepends_and_rpush_appends_items_in_order() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
 
         assert_eq!(
-            run(&store, &[b"RPUSH", b"list", b"c", b"d"]).await.unwrap(),
+            run(&state, &[b"RPUSH", b"list", b"c", b"d"]).await.unwrap(),
             RespValue::Integer(2)
         );
         assert_eq!(
-            run(&store, &[b"LPUSH", b"list", b"b", b"a"]).await.unwrap(),
+            run(&state, &[b"LPUSH", b"list", b"b", b"a"]).await.unwrap(),
             RespValue::Integer(4)
         );
         assert_eq!(
-            run(&store, &[b"RPUSH", b"list", b"e"]).await.unwrap(),
+            run(&state, &[b"RPUSH", b"list", b"e"]).await.unwrap(),
             RespValue::Integer(5)
         );
         assert_eq!(
-            run(&store, &[b"LLEN", b"list"]).await.unwrap(),
+            run(&state, &[b"LLEN", b"list"]).await.unwrap(),
             RespValue::Integer(5)
         );
         assert_eq!(
-            run(&store, &[b"LRANGE", b"list", b"0", b"-1"])
+            run(&state, &[b"LRANGE", b"list", b"0", b"-1"])
                 .await
                 .unwrap(),
             RespValue::Array(vec![
@@ -1455,13 +1454,13 @@ mod tests {
 
     #[tokio::test]
     async fn lrange_uses_inclusive_negative_indices() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"])
+        let state = ServerState::default();
+        run(&state, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"])
             .await
             .unwrap();
 
         assert_eq!(
-            run(&store, &[b"LRANGE", b"list", b"-3", b"-2"])
+            run(&state, &[b"LRANGE", b"list", b"-3", b"-2"])
                 .await
                 .unwrap(),
             RespValue::Array(vec![bulk(b"b"), bulk(b"c")])
@@ -1470,69 +1469,69 @@ mod tests {
 
     #[tokio::test]
     async fn lrange_rejects_extra_arguments() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"])
+        let state = ServerState::default();
+        run(&state, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"])
             .await
             .unwrap();
 
         assert_eq!(
-            run(&store, &[b"LRANGE", b"list", b"-3", b"-2", b"0"]).await,
+            run(&state, &[b"LRANGE", b"list", b"-3", b"-2", b"0"]).await,
             Err(CommandError::WrongNumberOfArguments),
         );
     }
 
     #[tokio::test]
     async fn lpop_with_count_returns_an_array_then_single_pop_removes_last_item() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c"])
+        let state = ServerState::default();
+        run(&state, &[b"RPUSH", b"list", b"a", b"b", b"c"])
             .await
             .unwrap();
 
         assert_eq!(
-            run(&store, &[b"LPOP", b"list", b"2"]).await.unwrap(),
+            run(&state, &[b"LPOP", b"list", b"2"]).await.unwrap(),
             RespValue::Array(vec![bulk(b"a"), bulk(b"b")])
         );
-        assert_eq!(run(&store, &[b"LPOP", b"list"]).await.unwrap(), bulk(b"c"));
+        assert_eq!(run(&state, &[b"LPOP", b"list"]).await.unwrap(), bulk(b"c"));
         assert_eq!(
-            run(&store, &[b"LPOP", b"list"]).await.unwrap(),
+            run(&state, &[b"LPOP", b"list"]).await.unwrap(),
             RespValue::NullBulkString
         );
-        assert!(store.lock().unwrap().is_empty());
+        assert!(state.db.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn lpop_rejects_a_noninteger_count_without_removing_items() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"RPUSH", b"list", b"a"]).await.unwrap();
+        let state = ServerState::default();
+        run(&state, &[b"RPUSH", b"list", b"a"]).await.unwrap();
 
         assert_eq!(
-            run(&store, &[b"LPOP", b"list", b"nope"]).await,
+            run(&state, &[b"LPOP", b"list", b"nope"]).await,
             Err(CommandError::InvalidInteger)
         );
-        assert_eq!(run(&store, &[b"LPOP", b"list"]).await.unwrap(), bulk(b"a"));
+        assert_eq!(run(&state, &[b"LPOP", b"list"]).await.unwrap(), bulk(b"a"));
     }
 
     #[tokio::test]
     async fn lpush_returns_wrong_type_for_a_string_key() {
-        let store = Mutex::new(Database::new());
-        run(&store, &[b"SET", b"key", b"value"]).await.unwrap();
+        let state = ServerState::default();
+        run(&state, &[b"SET", b"key", b"value"]).await.unwrap();
 
         assert_eq!(
-            run(&store, &[b"LPUSH", b"key", b"item"]).await,
+            run(&state, &[b"LPUSH", b"key", b"item"]).await,
             Err(CommandError::WrongType)
         );
     }
 
     #[tokio::test]
     async fn dispatcher_distinguishes_unknown_commands_from_extra_arguments() {
-        let store = Mutex::new(Database::new());
+        let state = ServerState::default();
 
         assert_eq!(
-            run(&store, &[b"UNKNOWN"]).await,
+            run(&state, &[b"UNKNOWN"]).await,
             Err(CommandError::UnsupportedCommand)
         );
         assert_eq!(
-            run(&store, &[b"PING", b"extra"]).await,
+            run(&state, &[b"PING", b"extra"]).await,
             Err(CommandError::WrongNumberOfArguments)
         );
     }
