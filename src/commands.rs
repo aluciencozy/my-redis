@@ -121,7 +121,7 @@ pub(super) async fn command_reply(
     request: RespValue,
     store: &Store,
     client: &mut ClientState,
-    config: &Arc<Config>,
+    config: &Config,
 ) -> Result<RespValue, CommandError> {
     let command = parse_command(request)?;
 
@@ -171,7 +171,7 @@ fn parse_command(request: RespValue) -> Result<Command, CommandError> {
 async fn execute_with_store(
     command: Command,
     store: &Store,
-    config: &Arc<Config>,
+    config: &Config,
 ) -> Result<RespValue, CommandError> {
     if command.name.eq_ignore_ascii_case(b"BLPOP") {
         return blpop(command.args, store).await;
@@ -188,7 +188,7 @@ async fn execute_with_store(
 fn execute_command(
     command: Command,
     db: &mut Database,
-    config: &Arc<Config>,
+    config: &Config,
 ) -> Result<RespValue, CommandError> {
     let Command { name, args } = command;
 
@@ -210,7 +210,7 @@ fn execute_command(
     }
 }
 
-fn info(args: CommandArgs, config: &Arc<Config>) -> Result<RespValue, CommandError> {
+fn info(args: CommandArgs, config: &Config) -> Result<RespValue, CommandError> {
     if args.as_slice().is_empty() {
         // handle no arguments later
         return Err(CommandError::WrongNumberOfArguments);
@@ -326,7 +326,7 @@ fn exec(
     mut args: CommandArgs,
     store: &Store,
     client: &mut ClientState,
-    config: &Arc<Config>,
+    config: &Config,
 ) -> Result<RespValue, CommandError> {
     if args.next().is_some() {
         return Err(CommandError::WrongNumberOfArguments);

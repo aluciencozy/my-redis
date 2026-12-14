@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
                 let mut iter = value.split_whitespace();
 
                 let (Some(host), Some(port), None) = (iter.next(), iter.next(), iter.next()) else {
-                    bail!("--replicaof rqeuires a host and a port");
+                    bail!("--replicaof requires a host and a port");
                 };
 
                 let port = port
@@ -120,7 +120,7 @@ async fn connection_loop(
     client: &mut ClientState,
     store: &Store,
     handler: &mut RespHandler,
-    config: &Arc<Config>,
+    config: &Config,
 ) -> Result<(), HandlerError> {
     while let Some(request) = handler.read_value().await? {
         let reply = match commands::command_reply(request, store, client, config).await {
