@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use crate::db::{Database, DatabaseError, ListEnd};
 use crate::resp::RespValue;
 
-use crate::{Config, ServerState};
+use crate::ServerState;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum CommandError {
@@ -125,7 +125,7 @@ pub(super) async fn command_reply(
     let command = parse_command(request)?;
 
     if command.name.eq_ignore_ascii_case(b"EXEC") {
-        return exec(command.args, &state.db, client, &state.config);
+        return exec(command.args, state, client);
     }
 
     if command.name.eq_ignore_ascii_case(b"MULTI") {
@@ -150,7 +150,7 @@ pub(super) async fn command_reply(
         return unwatch(command.args, &mut state.db.lock().unwrap(), client);
     }
 
-    execute_with_state(command, state).await
+    execute_command(command, state).await
 }
 
 fn parse_command(request: RespValue) -> Result<Command, CommandError> {
@@ -167,31 +167,28 @@ fn parse_command(request: RespValue) -> Result<Command, CommandError> {
     Ok(Command { name, args })
 }
 
-async fn execute_with_state(
-    command: Command,
-    state: &ServerState,
-) -> Result<RespValue, CommandError> {
+async fn execute_command(command: Command, state: &ServerState) -> Result<RespValue, CommandError> {
     if command.name.eq_ignore_ascii_case(b"BLPOP") {
         return blpop(command.args, &state.db).await;
     }
 
     let mut db = state.db.lock().unwrap();
 
-    let reply = execute_command(command, &mut db, &state.config);
+    let reply = dispatch_command(command, state, &mut db);
     db.flush_pending_waiters();
 
     reply
 }
 
-fn execute_command(
+fn dispatch_command(
     command: Command,
+    state: &ServerState,
     db: &mut Database,
-    config: &Config,
 ) -> Result<RespValue, CommandError> {
     let Command { name, args } = command;
 
     match name.as_slice() {
-        c if c.eq_ignore_ascii_case(b"INFO") => info(args, config),
+        c if c.eq_ignore_ascii_case(b"INFO") => info(args, &state),
         c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
         c if c.eq_ignore_ascii_case(b"BLPOP") => blpop_nowait(args, db),
@@ -208,7 +205,7 @@ fn execute_command(
     }
 }
 
-fn info(args: CommandArgs, config: &Config) -> Result<RespValue, CommandError> {
+fn info(args: CommandArgs, state: &ServerState) -> Result<RespValue, CommandError> {
     if args.as_slice().is_empty() {
         // handle no arguments later
         return Err(CommandError::WrongNumberOfArguments);
@@ -225,9 +222,19 @@ fn info(args: CommandArgs, config: &Config) -> Result<RespValue, CommandError> {
     }
 
     if replication_requested {
-        match &config.replicaof {
+        match &state.config.replicaof {
             Some(_) => Ok(RespValue::BulkString(b"role:slave".to_vec())),
-            None => Ok(RespValue::BulkString(b"role:master".to_vec())),
+            None => {
+                let replication_info = state.replication.lock().unwrap();
+
+                let info = format!(
+                    "role:master\r\nmaster_repl_offset:{}\r\nmaster_replid:{}",
+                    replication_info.offset, replication_info.replication_id
+                )
+                .into_bytes();
+
+                Ok(RespValue::BulkString(info))
+            }
         }
     } else {
         Err(CommandError::UnsupportedCommand)
@@ -322,9 +329,8 @@ fn discard(
 
 fn exec(
     mut args: CommandArgs,
-    store: &Mutex<Database>,
+    state: &ServerState,
     client: &mut ClientState,
-    config: &Config,
 ) -> Result<RespValue, CommandError> {
     if args.next().is_some() {
         return Err(CommandError::WrongNumberOfArguments);
@@ -336,7 +342,7 @@ fn exec(
 
     let mut replies = Vec::with_capacity(queue.len());
 
-    let mut db = store.lock().unwrap();
+    let mut db = state.db.lock().unwrap();
 
     for key in &client.watched_keys {
         db.remove_if_expired(key);
@@ -351,7 +357,7 @@ fn exec(
     }
 
     for command in queue {
-        let reply = match execute_command(command, &mut db, config) {
+        let reply = match dispatch_command(command, state, &mut db) {
             Ok(reply) => reply,
             Err(error) => error.into_reply(),
         };
@@ -652,6 +658,18 @@ fn ping(mut args: CommandArgs) -> Result<RespValue, CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Config, ReplicationState};
+
+    fn test_server_state() -> ServerState {
+        ServerState {
+            db: Mutex::new(Database::new()),
+            config: Config::default(),
+            replication: Mutex::new(ReplicationState {
+                replication_id: "test-replication-id".to_owned(),
+                offset: 0,
+            }),
+        }
+    }
 
     fn bulk(bytes: &[u8]) -> RespValue {
         RespValue::BulkString(bytes.to_vec())
@@ -686,7 +704,7 @@ mod tests {
 
     #[tokio::test]
     async fn watch_aborts_exec_for_all_watchers_without_running_queued_commands() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"SET", b"watched", b"old"]).await.unwrap();
         let mut first = ClientState::new();
         let mut second = ClientState::new();
@@ -722,7 +740,7 @@ mod tests {
 
     #[tokio::test]
     async fn watch_tracks_each_key_and_ignores_unrelated_changes() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let mut client = ClientState::new();
         for key in [b"first".as_slice(), b"second"] {
             run(&state, &[b"SET", key, b"old"]).await.unwrap();
@@ -758,7 +776,7 @@ mod tests {
     #[tokio::test]
     async fn watch_detects_creation_of_missing_or_previously_expired_keys() {
         for was_expired in [false, true] {
-            let state = ServerState::default();
+            let state = test_server_state();
             let mut client = ClientState::new();
             if was_expired {
                 state.db.lock().unwrap().set_string(
@@ -787,7 +805,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_detects_expiration_of_a_watched_key_without_an_intervening_access() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let mut client = ClientState::new();
         run(&state, &[b"SET", b"key", b"value"]).await.unwrap();
         run_with_client(&state, &mut client, &[b"WATCH", b"key"])
@@ -808,7 +826,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_and_no_op_mutations_do_not_invalidate_watches() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let mut client = ClientState::new();
         run(&state, &[b"SET", b"string", b"value"]).await.unwrap();
         run(&state, &[b"RPUSH", b"list", b"item"]).await.unwrap();
@@ -856,7 +874,7 @@ mod tests {
             (b"DISCARD", true, RespValue::SimpleString(b"OK".to_vec())),
             (b"UNWATCH", true, RespValue::SimpleString(b"OK".to_vec())),
         ] {
-            let state = ServerState::default();
+            let state = test_server_state();
             let mut client = ClientState::new();
             run_with_client(&state, &mut client, &[b"WATCH", b"first", b"second"])
                 .await
@@ -889,7 +907,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
 
-        let state = Arc::new(ServerState::default());
+        let state = Arc::new(test_server_state());
         let mut remaining = ClientState::new();
         run_with_client(&state, &mut remaining, &[b"WATCH", b"shared"])
             .await
@@ -938,7 +956,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_runs_queued_commands_in_order() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let mut client = ClientState::new();
 
         assert_eq!(
@@ -973,7 +991,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_returns_a_command_error_and_runs_the_remaining_commands() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"SET", b"key", b"hello"]).await.unwrap();
         let mut client = queue_transaction(&state, &[&[b"INCR", b"key"], &[b"GET", b"key"]]).await;
 
@@ -988,7 +1006,7 @@ mod tests {
 
     #[tokio::test]
     async fn clients_keep_independent_transaction_queues() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let mut first = queue_transaction(&state, &[&[b"SET", b"first", b"one"]]).await;
         let mut second = queue_transaction(&state, &[&[b"SET", b"second", b"two"]]).await;
 
@@ -1015,7 +1033,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn exec_blpop_returns_immediately_for_a_missing_key() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let mut client = queue_transaction(&state, &[&[b"BLPOP", b"jobs", b"0"]]).await;
 
         let reply = timeout(
@@ -1030,7 +1048,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_blpop_pops_an_existing_item() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
         let mut client = queue_transaction(&state, &[&[b"BLPOP", b"jobs", b"0"]]).await;
 
@@ -1049,7 +1067,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_execs_return_separate_runs_of_increments() {
-        let state = Arc::new(ServerState::default());
+        let state = Arc::new(test_server_state());
         let incr: &[&[u8]] = &[b"INCR", b"counter"];
         let commands = [incr; 64];
         let first = queue_transaction(&state, &commands).await;
@@ -1081,7 +1099,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn exec_serves_blocked_clients_after_running_all_commands() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let blocked = run(&state, &[b"BLPOP", b"jobs", b"0"]);
         tokio::pin!(blocked);
         assert_waiting(blocked.as_mut()).await;
@@ -1112,7 +1130,7 @@ mod tests {
 
     #[tokio::test]
     async fn discard_drops_queued_commands_and_ends_the_transaction() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let mut client = ClientState::new();
         run_with_client(&state, &mut client, &[b"MULTI"])
             .await
@@ -1133,7 +1151,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_and_discard_require_an_active_transaction() {
-        let state = ServerState::default();
+        let state = test_server_state();
 
         assert_eq!(
             run(&state, &[b"EXEC"]).await,
@@ -1147,7 +1165,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_creates_a_missing_key_with_value_one() {
-        let state = ServerState::default();
+        let state = test_server_state();
 
         assert_eq!(
             run(&state, &[b"INCR", b"key"]).await,
@@ -1158,7 +1176,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_updates_positive_and_negative_integers() {
-        let state = ServerState::default();
+        let state = test_server_state();
 
         for (initial, expected) in [("5", 6), ("-5", -4)] {
             run(&state, &[b"SET", b"key", initial.as_bytes()])
@@ -1178,7 +1196,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_rejects_a_nonnumeric_value_without_changing_it() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"SET", b"key", b"hello"]).await.unwrap();
 
         assert_eq!(
@@ -1190,7 +1208,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_rejects_overflow_without_changing_the_value() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let max = i64::MAX.to_string();
         run(&state, &[b"SET", b"key", max.as_bytes()])
             .await
@@ -1208,7 +1226,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_returns_wrong_type_for_a_list() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"RPUSH", b"key", b"5"]).await.unwrap();
 
         assert_eq!(
@@ -1220,7 +1238,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_replaces_an_expired_key_with_value_one() {
-        let state = ServerState::default();
+        let state = test_server_state();
         state
             .db
             .lock()
@@ -1245,7 +1263,7 @@ mod tests {
 
     #[tokio::test]
     async fn blpop_rejects_negative_and_nonfinite_timeouts() {
-        let state = ServerState::default();
+        let state = test_server_state();
 
         for seconds in [b"-1".as_slice(), b"NaN", b"inf"] {
             assert_eq!(
@@ -1257,7 +1275,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn blpop_with_zero_timeout_waits_for_a_push() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let reply = run(&state, &[b"BLPOP", b"jobs", b"0"]);
         tokio::pin!(reply);
 
@@ -1277,7 +1295,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn blpop_times_out_after_half_a_second_and_leaves_later_push_available() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let start = tokio::time::Instant::now();
 
         assert_eq!(
@@ -1301,7 +1319,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn blpop_delivers_to_next_waiter_after_first_times_out() {
-        let state = ServerState::default();
+        let state = test_server_state();
         let first = run(&state, &[b"BLPOP", b"jobs", b"0.1"]);
         let second = run(&state, &[b"BLPOP", b"jobs", b"2"]);
         tokio::pin!(first, second);
@@ -1325,17 +1343,19 @@ mod tests {
 
     #[tokio::test]
     async fn info_returns_replication_among_multiple_sections() {
-        let state = ServerState::default();
+        let state = test_server_state();
 
         assert_eq!(
             run(&state, &[b"INFO", b"server", b"RePlIcAtIoN", b"memory"]).await,
-            Ok(bulk(b"role:master"))
+            Ok(bulk(
+                b"role:master\r\nmaster_repl_offset:0\r\nmaster_replid:test-replication-id"
+            ))
         );
     }
 
     #[tokio::test]
     async fn ping_accepts_mixed_case_and_returns_pong() {
-        let state = ServerState::default();
+        let state = test_server_state();
 
         assert_eq!(
             run(&state, &[b"PiNg"]).await.unwrap(),
@@ -1345,7 +1365,7 @@ mod tests {
 
     #[tokio::test]
     async fn echo_preserves_binary_bytes() {
-        let state = ServerState::default();
+        let state = test_server_state();
 
         assert_eq!(
             run(&state, &[b"ECHO", b"\xff\r\n"]).await.unwrap(),
@@ -1355,7 +1375,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_stores_bytes_that_get_returns() {
-        let state = ServerState::default();
+        let state = test_server_state();
 
         assert_eq!(
             run(&state, &[b"SET", b"key", b"\xff\0"]).await.unwrap(),
@@ -1369,7 +1389,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_returns_null_for_missing_and_expired_keys() {
-        let state = ServerState::default();
+        let state = test_server_state();
         state.db.lock().unwrap().set_string(
             b"expired".to_vec(),
             b"old".to_vec(),
@@ -1387,7 +1407,7 @@ mod tests {
 
     #[tokio::test]
     async fn lpush_creates_a_list_at_an_expired_string_key() {
-        let state = ServerState::default();
+        let state = test_server_state();
         state
             .db
             .lock()
@@ -1408,7 +1428,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_with_zero_expiry_preserves_existing_value() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"SET", b"key", b"old"]).await.unwrap();
 
         assert_eq!(
@@ -1420,7 +1440,7 @@ mod tests {
 
     #[tokio::test]
     async fn lpush_prepends_and_rpush_appends_items_in_order() {
-        let state = ServerState::default();
+        let state = test_server_state();
 
         assert_eq!(
             run(&state, &[b"RPUSH", b"list", b"c", b"d"]).await.unwrap(),
@@ -1454,7 +1474,7 @@ mod tests {
 
     #[tokio::test]
     async fn lrange_uses_inclusive_negative_indices() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"])
             .await
             .unwrap();
@@ -1469,7 +1489,7 @@ mod tests {
 
     #[tokio::test]
     async fn lrange_rejects_extra_arguments() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"])
             .await
             .unwrap();
@@ -1482,7 +1502,7 @@ mod tests {
 
     #[tokio::test]
     async fn lpop_with_count_returns_an_array_then_single_pop_removes_last_item() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"RPUSH", b"list", b"a", b"b", b"c"])
             .await
             .unwrap();
@@ -1501,7 +1521,7 @@ mod tests {
 
     #[tokio::test]
     async fn lpop_rejects_a_noninteger_count_without_removing_items() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"RPUSH", b"list", b"a"]).await.unwrap();
 
         assert_eq!(
@@ -1513,7 +1533,7 @@ mod tests {
 
     #[tokio::test]
     async fn lpush_returns_wrong_type_for_a_string_key() {
-        let state = ServerState::default();
+        let state = test_server_state();
         run(&state, &[b"SET", b"key", b"value"]).await.unwrap();
 
         assert_eq!(
@@ -1524,7 +1544,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatcher_distinguishes_unknown_commands_from_extra_arguments() {
-        let state = ServerState::default();
+        let state = test_server_state();
 
         assert_eq!(
             run(&state, &[b"UNKNOWN"]).await,

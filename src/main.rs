@@ -31,10 +31,15 @@ impl Default for Config {
     }
 }
 
-#[derive(Default)]
+struct ReplicationState {
+    replication_id: String,
+    offset: u64,
+}
+
 struct ServerState {
     db: Mutex<Database>,
     config: Config,
+    replication: Mutex<ReplicationState>,
 }
 
 #[tokio::main]
@@ -88,6 +93,10 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(ServerState {
         db: Mutex::new(Database::new()),
         config,
+        replication: Mutex::new(ReplicationState {
+            replication_id: "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb".to_string(),
+            offset: 0,
+        }),
     });
 
     loop {
