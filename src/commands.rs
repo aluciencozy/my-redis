@@ -188,6 +188,7 @@ fn dispatch_command(
     let Command { name, args } = command;
 
     match name.as_slice() {
+        c if c.eq_ignore_ascii_case(b"PSYNC") => psync(args, state),
         c if c.eq_ignore_ascii_case(b"REPLCONF") => replconf(args, state),
         c if c.eq_ignore_ascii_case(b"INFO") => info(args, state),
         c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
@@ -204,6 +205,18 @@ fn dispatch_command(
         c if c.eq_ignore_ascii_case(b"PING") => ping(args),
         _ => Err(CommandError::UnsupportedCommand),
     }
+}
+
+fn psync(_args: CommandArgs, state: &ServerState) -> Result<RespValue, CommandError> {
+    // handle arguments later
+    let replication_info = state.replication.lock().unwrap();
+
+    let info = format!("FULLRESYNC {} {}", { &replication_info.replication_id }, {
+        &replication_info.offset
+    })
+    .into_bytes();
+
+    Ok(RespValue::SimpleString(info))
 }
 
 fn replconf(_args: CommandArgs, _state: &ServerState) -> Result<RespValue, CommandError> {
