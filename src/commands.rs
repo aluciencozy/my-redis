@@ -117,40 +117,51 @@ impl ClientState {
     }
 }
 
+pub(super) enum CommandResponse {
+    Reply(RespValue),
+    FullResync(RespValue),
+}
+
 pub(super) async fn command_reply(
     request: RespValue,
     state: &ServerState,
     client: &mut ClientState,
-) -> Result<RespValue, CommandError> {
+) -> Result<CommandResponse, CommandError> {
+    use CommandResponse::{FullResync, Reply};
+
     let command = parse_command(request)?;
 
     if command.name.eq_ignore_ascii_case(b"EXEC") {
-        return exec(command.args, state, client);
+        return exec(command.args, state, client).map(Reply);
     }
 
     if command.name.eq_ignore_ascii_case(b"MULTI") {
-        return multi(command.args, &mut client.transaction);
+        return multi(command.args, &mut client.transaction).map(Reply);
     }
 
     if command.name.eq_ignore_ascii_case(b"DISCARD") {
-        return discard(command.args, &mut state.db.lock().unwrap(), client);
+        return discard(command.args, &mut state.db.lock().unwrap(), client).map(Reply);
     }
 
     if command.name.eq_ignore_ascii_case(b"WATCH") {
-        return watch(command.args, &state.db, client);
+        return watch(command.args, &state.db, client).map(Reply);
     }
 
     if let Some(queue) = client.transaction.as_mut() {
         queue.push(command);
 
-        return Ok(RespValue::SimpleString(b"QUEUED".to_vec()));
+        return Ok(Reply(RespValue::SimpleString(b"QUEUED".to_vec())));
+    }
+
+    if command.name.eq_ignore_ascii_case(b"PSYNC") {
+        return psync(command.args, state).map(FullResync);
     }
 
     if command.name.eq_ignore_ascii_case(b"UNWATCH") {
-        return unwatch(command.args, &mut state.db.lock().unwrap(), client);
+        return unwatch(command.args, &mut state.db.lock().unwrap(), client).map(Reply);
     }
 
-    execute_command(command, state).await
+    execute_command(command, state).await.map(Reply)
 }
 
 fn parse_command(request: RespValue) -> Result<Command, CommandError> {
@@ -188,7 +199,6 @@ fn dispatch_command(
     let Command { name, args } = command;
 
     match name.as_slice() {
-        c if c.eq_ignore_ascii_case(b"PSYNC") => psync(args, state),
         c if c.eq_ignore_ascii_case(b"REPLCONF") => replconf(args, state),
         c if c.eq_ignore_ascii_case(b"INFO") => info(args, state),
         c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
@@ -706,7 +716,10 @@ mod tests {
         parts: &[&[u8]],
     ) -> Result<RespValue, CommandError> {
         let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
-        command_reply(request, state, client).await
+        match command_reply(request, state, client).await? {
+            CommandResponse::Reply(reply) => Ok(reply),
+            CommandResponse::FullResync(_) => panic!("expected a regular command reply"),
+        }
     }
 
     async fn queue_transaction(state: &ServerState, commands: &[&[&[u8]]]) -> ClientState {
@@ -921,6 +934,44 @@ mod tests {
             assert_eq!(db.watcher_count(b"first"), 0);
             assert_eq!(db.watcher_count(b"second"), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn psync_sends_one_snapshot_before_the_next_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut socket = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_socket, _) = listener.accept().await.unwrap();
+        let connection = tokio::spawn(async move {
+            crate::handle_connection(server_socket, &test_server_state()).await
+        });
+
+        let psync = RespValue::Array(vec![bulk(b"PSYNC"), bulk(b"?"), bulk(b"-1")]);
+        let ping = RespValue::Array(vec![bulk(b"PING")]);
+        socket.write_all(&psync.encode()).await.unwrap();
+        socket.write_all(&ping.encode()).await.unwrap();
+        socket.shutdown().await.unwrap();
+
+        let mut received = Vec::new();
+        timeout(Duration::from_secs(1), socket.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        connection.await.unwrap().unwrap();
+
+        let snapshot = include_bytes!("../empty.rdb");
+        let mut expected = format!(
+            "+FULLRESYNC test-replication-id 0\r\n${}\r\n",
+            snapshot.len()
+        )
+        .into_bytes();
+        expected.extend_from_slice(snapshot);
+        expected.extend_from_slice(b"+PONG\r\n");
+        assert_eq!(received, expected);
     }
 
     #[tokio::test]

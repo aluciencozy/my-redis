@@ -62,3 +62,14 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
 
     Ok(handler)
 }
+
+pub(super) async fn send_rdb(handler: &mut RespHandler) -> std::io::Result<()> {
+    let contents = include_bytes!("../empty.rdb");
+
+    let header = format!("${}\r\n", contents.len());
+
+    handler.write_frame(header.as_bytes()).await?;
+    handler.write_frame(contents).await?;
+
+    Ok(())
+}

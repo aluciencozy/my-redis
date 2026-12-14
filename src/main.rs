@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, bail};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::commands::{ClientState, clear_watch_state};
+use crate::commands::{ClientState, CommandResponse, clear_watch_state};
 use crate::db::Database;
 use crate::replication::handshake;
 use crate::resp::{HandlerError, RespHandler};
@@ -140,12 +140,14 @@ async fn connection_loop(
     handler: &mut RespHandler,
 ) -> Result<(), HandlerError> {
     while let Some(request) = handler.read_value().await? {
-        let reply = match commands::command_reply(request, state, client).await {
-            Ok(reply) => reply,
-            Err(error) => error.into_reply(),
-        };
-
-        handler.write_frame(&reply.encode()).await?
+        match commands::command_reply(request, state, client).await {
+            Ok(CommandResponse::Reply(reply)) => handler.write_frame(&reply.encode()).await?,
+            Ok(CommandResponse::FullResync(reply)) => {
+                handler.write_frame(&reply.encode()).await?;
+                replication::send_rdb(handler).await?;
+            }
+            Err(error) => handler.write_frame(&error.into_reply().encode()).await?,
+        }
     }
 
     Ok(())
