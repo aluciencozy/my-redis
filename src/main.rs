@@ -145,7 +145,7 @@ async fn connection_loop(
             Err(error) => error.into_reply(),
         };
 
-        handler.write_reply(&reply.encode()).await?
+        handler.write_frame(&reply.encode()).await?
     }
 
     Ok(())

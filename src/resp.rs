@@ -121,7 +121,7 @@ impl RespHandler {
         }
     }
 
-    pub(crate) async fn write_reply(&mut self, reply: &[u8]) -> std::io::Result<()> {
+    pub(crate) async fn write_frame(&mut self, reply: &[u8]) -> std::io::Result<()> {
         self.stream.write_all(reply).await
     }
 }
