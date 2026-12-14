@@ -137,6 +137,7 @@ pub(crate) fn parse_resp(buf: &[u8], pos: usize) -> ParseResult {
     match byte {
         b'$' => parse_bulk_string(buf, pos + 1),
         b'*' => parse_array(buf, pos + 1),
+        b'+' => parse_simple_string(buf, pos + 1),
         b => Err(RespError::UnsupportedType(b)),
     }
 }
@@ -186,6 +187,23 @@ fn parse_bulk_string(buf: &[u8], pos: usize) -> ParseResult {
         RespValue::BulkString(buf[payload_start..payload_end].to_vec()),
         next_pos,
     )))
+}
+
+fn parse_simple_string(buf: &[u8], pos: usize) -> ParseResult {
+    if buf.len() < pos + 2 {
+        return Ok(None);
+    }
+
+    let rel_crlf = match buf[pos..].windows(2).position(|w| w == b"\r\n") {
+        Some(idx) => idx,
+        None => return Ok(None),
+    };
+
+    let crlf = pos + rel_crlf;
+    let payload = buf[pos..crlf].to_vec();
+    let next_pos = crlf + 2;
+
+    Ok(Some((RespValue::BulkString(payload), next_pos)))
 }
 
 fn parse_crlf(buf: &[u8], pos: usize) -> Result<Option<usize>, RespError> {
