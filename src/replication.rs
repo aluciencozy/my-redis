@@ -1,13 +1,9 @@
 use tokio::net::TcpStream;
 
-use crate::Config;
 use crate::resp::RespHandler;
 use crate::{MasterAddress, resp::RespValue};
 
-pub(super) async fn handshake(
-    master: &MasterAddress,
-    config: &Config,
-) -> anyhow::Result<RespHandler> {
+pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Result<RespHandler> {
     let stream = TcpStream::connect((master.host.as_str(), master.port)).await?;
     let mut handler = RespHandler::new(stream);
 
@@ -20,7 +16,7 @@ pub(super) async fn handshake(
     let listening_port = RespValue::Array(vec![
         RespValue::BulkString(b"REPLCONF".to_vec()),
         RespValue::BulkString(b"listening-port".to_vec()),
-        RespValue::BulkString(config.port.to_string().into_bytes()),
+        RespValue::BulkString(port.to_string().into_bytes()),
     ]);
 
     handler.write_frame(&listening_port.encode()).await?;
