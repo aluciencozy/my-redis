@@ -31,8 +31,6 @@ impl Default for Config {
     }
 }
 
-type Store = Arc<Mutex<Database>>;
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
@@ -81,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to listen on {address}"))?;
 
-    let store: Store = Arc::new(Mutex::new(Database::new()));
+    let store = Arc::new(Mutex::new(Database::new()));
     let config = Arc::new(config);
 
     loop {
@@ -103,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn handle_connection(
     stream: TcpStream,
-    store: Store,
+    store: Arc<Mutex<Database>>,
     config: Arc<Config>,
 ) -> Result<(), HandlerError> {
     let mut handler = RespHandler::new(stream);
@@ -118,7 +116,7 @@ async fn handle_connection(
 
 async fn connection_loop(
     client: &mut ClientState,
-    store: &Store,
+    store: &Mutex<Database>,
     handler: &mut RespHandler,
     config: &Config,
 ) -> Result<(), HandlerError> {

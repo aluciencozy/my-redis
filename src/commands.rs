@@ -1,6 +1,6 @@
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use crate::db::{Database, DatabaseError, ListEnd};
 use crate::resp::RespValue;
 
-use crate::{Config, Store};
+use crate::Config;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum CommandError {
@@ -119,7 +119,7 @@ impl ClientState {
 
 pub(super) async fn command_reply(
     request: RespValue,
-    store: &Store,
+    store: &Mutex<Database>,
     client: &mut ClientState,
     config: &Config,
 ) -> Result<RespValue, CommandError> {
@@ -170,7 +170,7 @@ fn parse_command(request: RespValue) -> Result<Command, CommandError> {
 
 async fn execute_with_store(
     command: Command,
-    store: &Store,
+    store: &Mutex<Database>,
     config: &Config,
 ) -> Result<RespValue, CommandError> {
     if command.name.eq_ignore_ascii_case(b"BLPOP") {
@@ -271,7 +271,7 @@ fn unwatch(
 
 fn watch(
     mut args: CommandArgs,
-    store: &Store,
+    store: &Mutex<Database>,
     client: &mut ClientState,
 ) -> Result<RespValue, CommandError> {
     let Some(RespValue::BulkString(key)) = args.next() else {
@@ -324,7 +324,7 @@ fn discard(
 
 fn exec(
     mut args: CommandArgs,
-    store: &Store,
+    store: &Mutex<Database>,
     client: &mut ClientState,
     config: &Config,
 ) -> Result<RespValue, CommandError> {
@@ -427,7 +427,7 @@ fn blpop_nowait(args: CommandArgs, db: &mut Database) -> Result<RespValue, Comma
     Ok(RespValue::NullArray)
 }
 
-async fn blpop(args: CommandArgs, store: &Store) -> Result<RespValue, CommandError> {
+async fn blpop(args: CommandArgs, store: &Mutex<Database>) -> Result<RespValue, CommandError> {
     let (key, duration) = parse_blpop_args(args)?;
 
     let mut receiver = {
@@ -659,12 +659,12 @@ mod tests {
         RespValue::BulkString(bytes.to_vec())
     }
 
-    async fn run(store: &Store, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
+    async fn run(store: &Mutex<Database>, parts: &[&[u8]]) -> Result<RespValue, CommandError> {
         run_with_client(store, &mut ClientState::new(), parts).await
     }
 
     async fn run_with_client(
-        store: &Store,
+        store: &Mutex<Database>,
         client: &mut ClientState,
         parts: &[&[u8]],
     ) -> Result<RespValue, CommandError> {
@@ -672,7 +672,7 @@ mod tests {
         command_reply(request, store, client, &Config::default()).await
     }
 
-    async fn queue_transaction(store: &Store, commands: &[&[&[u8]]]) -> ClientState {
+    async fn queue_transaction(store: &Mutex<Database>, commands: &[&[&[u8]]]) -> ClientState {
         let mut client = ClientState::new();
         run_with_client(store, &mut client, &[b"MULTI"])
             .await
@@ -688,7 +688,7 @@ mod tests {
 
     #[tokio::test]
     async fn watch_aborts_exec_for_all_watchers_without_running_queued_commands() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"SET", b"watched", b"old"]).await.unwrap();
         let mut first = ClientState::new();
         let mut second = ClientState::new();
@@ -724,7 +724,7 @@ mod tests {
 
     #[tokio::test]
     async fn watch_tracks_each_key_and_ignores_unrelated_changes() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let mut client = ClientState::new();
         for key in [b"first".as_slice(), b"second"] {
             run(&store, &[b"SET", key, b"old"]).await.unwrap();
@@ -760,7 +760,7 @@ mod tests {
     #[tokio::test]
     async fn watch_detects_creation_of_missing_or_previously_expired_keys() {
         for was_expired in [false, true] {
-            let store = Store::default();
+            let store = Mutex::new(Database::new());
             let mut client = ClientState::new();
             if was_expired {
                 store.lock().unwrap().set_string(
@@ -789,7 +789,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_detects_expiration_of_a_watched_key_without_an_intervening_access() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let mut client = ClientState::new();
         run(&store, &[b"SET", b"key", b"value"]).await.unwrap();
         run_with_client(&store, &mut client, &[b"WATCH", b"key"])
@@ -810,7 +810,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_and_no_op_mutations_do_not_invalidate_watches() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let mut client = ClientState::new();
         run(&store, &[b"SET", b"string", b"value"]).await.unwrap();
         run(&store, &[b"RPUSH", b"list", b"item"]).await.unwrap();
@@ -858,7 +858,7 @@ mod tests {
             (b"DISCARD", true, RespValue::SimpleString(b"OK".to_vec())),
             (b"UNWATCH", true, RespValue::SimpleString(b"OK".to_vec())),
         ] {
-            let store = Store::default();
+            let store = Mutex::new(Database::new());
             let mut client = ClientState::new();
             run_with_client(&store, &mut client, &[b"WATCH", b"first", b"second"])
                 .await
@@ -891,7 +891,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
 
-        let store = Store::default();
+        let store = Arc::new(Mutex::new(Database::new()));
         let mut remaining = ClientState::new();
         run_with_client(&store, &mut remaining, &[b"WATCH", b"shared"])
             .await
@@ -941,7 +941,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_runs_queued_commands_in_order() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let mut client = ClientState::new();
 
         assert_eq!(
@@ -976,7 +976,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_returns_a_command_error_and_runs_the_remaining_commands() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"SET", b"key", b"hello"]).await.unwrap();
         let mut client = queue_transaction(&store, &[&[b"INCR", b"key"], &[b"GET", b"key"]]).await;
 
@@ -991,7 +991,7 @@ mod tests {
 
     #[tokio::test]
     async fn clients_keep_independent_transaction_queues() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let mut first = queue_transaction(&store, &[&[b"SET", b"first", b"one"]]).await;
         let mut second = queue_transaction(&store, &[&[b"SET", b"second", b"two"]]).await;
 
@@ -1018,7 +1018,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn exec_blpop_returns_immediately_for_a_missing_key() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let mut client = queue_transaction(&store, &[&[b"BLPOP", b"jobs", b"0"]]).await;
 
         let reply = timeout(
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_blpop_pops_an_existing_item() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"RPUSH", b"jobs", b"work"]).await.unwrap();
         let mut client = queue_transaction(&store, &[&[b"BLPOP", b"jobs", b"0"]]).await;
 
@@ -1052,7 +1052,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_execs_return_separate_runs_of_increments() {
-        let store = Store::default();
+        let store = Arc::new(Mutex::new(Database::new()));
         let incr: &[&[u8]] = &[b"INCR", b"counter"];
         let commands = [incr; 64];
         let first = queue_transaction(&store, &commands).await;
@@ -1084,7 +1084,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn exec_serves_blocked_clients_after_running_all_commands() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let blocked = run(&store, &[b"BLPOP", b"jobs", b"0"]);
         tokio::pin!(blocked);
         assert_waiting(blocked.as_mut()).await;
@@ -1115,7 +1115,7 @@ mod tests {
 
     #[tokio::test]
     async fn discard_drops_queued_commands_and_ends_the_transaction() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let mut client = ClientState::new();
         run_with_client(&store, &mut client, &[b"MULTI"])
             .await
@@ -1136,7 +1136,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_and_discard_require_an_active_transaction() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
 
         assert_eq!(
             run(&store, &[b"EXEC"]).await,
@@ -1150,7 +1150,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_creates_a_missing_key_with_value_one() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
 
         assert_eq!(
             run(&store, &[b"INCR", b"key"]).await,
@@ -1161,7 +1161,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_updates_positive_and_negative_integers() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
 
         for (initial, expected) in [("5", 6), ("-5", -4)] {
             run(&store, &[b"SET", b"key", initial.as_bytes()])
@@ -1181,7 +1181,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_rejects_a_nonnumeric_value_without_changing_it() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"SET", b"key", b"hello"]).await.unwrap();
 
         assert_eq!(
@@ -1193,7 +1193,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_rejects_overflow_without_changing_the_value() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let max = i64::MAX.to_string();
         run(&store, &[b"SET", b"key", max.as_bytes()])
             .await
@@ -1211,7 +1211,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_returns_wrong_type_for_a_list() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"RPUSH", b"key", b"5"]).await.unwrap();
 
         assert_eq!(
@@ -1223,7 +1223,7 @@ mod tests {
 
     #[tokio::test]
     async fn incr_replaces_an_expired_key_with_value_one() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         store
             .lock()
             .unwrap()
@@ -1247,7 +1247,7 @@ mod tests {
 
     #[tokio::test]
     async fn blpop_rejects_negative_and_nonfinite_timeouts() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
 
         for seconds in [b"-1".as_slice(), b"NaN", b"inf"] {
             assert_eq!(
@@ -1259,7 +1259,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn blpop_with_zero_timeout_waits_for_a_push() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let reply = run(&store, &[b"BLPOP", b"jobs", b"0"]);
         tokio::pin!(reply);
 
@@ -1279,7 +1279,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn blpop_times_out_after_half_a_second_and_leaves_later_push_available() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let start = tokio::time::Instant::now();
 
         assert_eq!(
@@ -1303,7 +1303,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn blpop_delivers_to_next_waiter_after_first_times_out() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         let first = run(&store, &[b"BLPOP", b"jobs", b"0.1"]);
         let second = run(&store, &[b"BLPOP", b"jobs", b"2"]);
         tokio::pin!(first, second);
@@ -1327,7 +1327,7 @@ mod tests {
 
     #[tokio::test]
     async fn info_returns_replication_among_multiple_sections() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
 
         assert_eq!(
             run(&store, &[b"INFO", b"server", b"RePlIcAtIoN", b"memory"]).await,
@@ -1337,7 +1337,7 @@ mod tests {
 
     #[tokio::test]
     async fn ping_accepts_mixed_case_and_returns_pong() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
 
         assert_eq!(
             run(&store, &[b"PiNg"]).await.unwrap(),
@@ -1347,7 +1347,7 @@ mod tests {
 
     #[tokio::test]
     async fn echo_preserves_binary_bytes() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
 
         assert_eq!(
             run(&store, &[b"ECHO", b"\xff\r\n"]).await.unwrap(),
@@ -1357,7 +1357,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_stores_bytes_that_get_returns() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
 
         assert_eq!(
             run(&store, &[b"SET", b"key", b"\xff\0"]).await.unwrap(),
@@ -1371,7 +1371,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_returns_null_for_missing_and_expired_keys() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         store.lock().unwrap().set_string(
             b"expired".to_vec(),
             b"old".to_vec(),
@@ -1389,7 +1389,7 @@ mod tests {
 
     #[tokio::test]
     async fn lpush_creates_a_list_at_an_expired_string_key() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         store
             .lock()
             .unwrap()
@@ -1409,7 +1409,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_with_zero_expiry_preserves_existing_value() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"SET", b"key", b"old"]).await.unwrap();
 
         assert_eq!(
@@ -1421,7 +1421,7 @@ mod tests {
 
     #[tokio::test]
     async fn lpush_prepends_and_rpush_appends_items_in_order() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
 
         assert_eq!(
             run(&store, &[b"RPUSH", b"list", b"c", b"d"]).await.unwrap(),
@@ -1455,7 +1455,7 @@ mod tests {
 
     #[tokio::test]
     async fn lrange_uses_inclusive_negative_indices() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"])
             .await
             .unwrap();
@@ -1470,7 +1470,7 @@ mod tests {
 
     #[tokio::test]
     async fn lrange_rejects_extra_arguments() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c", b"d"])
             .await
             .unwrap();
@@ -1483,7 +1483,7 @@ mod tests {
 
     #[tokio::test]
     async fn lpop_with_count_returns_an_array_then_single_pop_removes_last_item() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"RPUSH", b"list", b"a", b"b", b"c"])
             .await
             .unwrap();
@@ -1502,7 +1502,7 @@ mod tests {
 
     #[tokio::test]
     async fn lpop_rejects_a_noninteger_count_without_removing_items() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"RPUSH", b"list", b"a"]).await.unwrap();
 
         assert_eq!(
@@ -1514,7 +1514,7 @@ mod tests {
 
     #[tokio::test]
     async fn lpush_returns_wrong_type_for_a_string_key() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
         run(&store, &[b"SET", b"key", b"value"]).await.unwrap();
 
         assert_eq!(
@@ -1525,7 +1525,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatcher_distinguishes_unknown_commands_from_extra_arguments() {
-        let store = Store::default();
+        let store = Mutex::new(Database::new());
 
         assert_eq!(
             run(&store, &[b"UNKNOWN"]).await,
