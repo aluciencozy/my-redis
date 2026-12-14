@@ -203,7 +203,7 @@ fn parse_simple_string(buf: &[u8], pos: usize) -> ParseResult {
     let payload = buf[pos..crlf].to_vec();
     let next_pos = crlf + 2;
 
-    Ok(Some((RespValue::BulkString(payload), next_pos)))
+    Ok(Some((RespValue::SimpleString(payload), next_pos)))
 }
 
 fn parse_crlf(buf: &[u8], pos: usize) -> Result<Option<usize>, RespError> {
