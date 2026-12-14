@@ -142,8 +142,8 @@ async fn connection_loop(
     state: &ServerState,
     handler: &mut RespHandler,
 ) -> Result<(), HandlerError> {
-    while let Some(request) = handler.read_value().await? {
-        match commands::command_reply(request, state, client).await {
+    while let Some(frame) = handler.read_frame().await? {
+        match commands::command_reply(frame.value, state, client).await {
             Ok(CommandResponse::Reply(reply)) => handler.write_frame(&reply.encode()).await?,
             Ok(CommandResponse::FullResync(reply)) => {
                 let (tx, rx) = mpsc::unbounded_channel();

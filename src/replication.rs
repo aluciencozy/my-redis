@@ -12,7 +12,7 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
 
     handler.write_frame(&ping.encode()).await?;
 
-    let response = handler.read_value().await?;
+    let response = handler.read_frame().await?.map(|frame| frame.value);
 
     if response != Some(RespValue::SimpleString(b"PONG".to_vec())) {
         anyhow::bail!("Expected PONG, received {response:?}");
@@ -26,7 +26,7 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
 
     handler.write_frame(&listening_port.encode()).await?;
 
-    let response = handler.read_value().await?;
+    let response = handler.read_frame().await?.map(|frame| frame.value);
 
     if response != Some(RespValue::SimpleString(b"OK".to_vec())) {
         anyhow::bail!("Expected OK after REPLCONF listening-port, received {response:?}");
@@ -40,7 +40,7 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
 
     handler.write_frame(&replica_capabilities.encode()).await?;
 
-    let response = handler.read_value().await?;
+    let response = handler.read_frame().await?.map(|frame| frame.value);
 
     if response != Some(RespValue::SimpleString(b"OK".to_vec())) {
         anyhow::bail!("Expected OK after REPLCONF capa, received {response:?}");
@@ -54,7 +54,7 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
 
     handler.write_frame(&psync.encode()).await?;
 
-    let _response = handler.read_value().await?;
+    let _response = handler.read_frame().await?;
 
     Ok(handler)
 }
