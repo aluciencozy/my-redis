@@ -270,6 +270,14 @@ mod tests {
     }
 
     #[test]
+    fn parse_simple_string_stops_after_crlf() {
+        assert_eq!(
+            parse_resp(b"+PONG\r\n+OK\r\n", 0).unwrap(),
+            Some((RespValue::SimpleString(b"PONG".to_vec()), 7))
+        );
+    }
+
+    #[test]
     fn parse_normal_bulk_string() {
         let input = b"$3\r\nhey\r\n";
 
