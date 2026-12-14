@@ -211,9 +211,10 @@ fn psync(_args: CommandArgs, state: &ServerState) -> Result<RespValue, CommandEr
     // handle arguments later
     let replication_info = state.replication.lock().unwrap();
 
-    let info = format!("FULLRESYNC {} {}", { &replication_info.replication_id }, {
-        &replication_info.offset
-    })
+    let info = format!(
+        "FULLRESYNC {} {}",
+        replication_info.replication_id, replication_info.offset
+    )
     .into_bytes();
 
     Ok(RespValue::SimpleString(info))
