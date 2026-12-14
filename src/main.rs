@@ -103,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
 
     // if replica, perform handshake to establish master slave relation
     let _master_stream = match &state.config.replicaof {
-        Some(master) => Some(handshake(master).await?),
+        Some(master) => Some(handshake(master, &state.config).await?),
         None => None,
     };
 
