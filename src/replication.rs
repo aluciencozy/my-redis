@@ -2,8 +2,8 @@ use bytes::Bytes;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::ServerState;
 use crate::resp::RespHandler;
+use crate::{ClientState, ServerState, commands};
 use crate::{MasterAddress, resp::RespValue};
 
 pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Result<RespHandler> {
@@ -58,6 +58,8 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
 
     let _response = handler.read_frame().await?;
 
+    handler.read_rdb().await?;
+
     Ok(handler)
 }
 
@@ -78,6 +80,19 @@ pub(super) async fn replica_loop(
 ) -> std::io::Result<()> {
     while let Some(message) = rx.recv().await {
         handler.write_frame(&message).await?;
+    }
+
+    Ok(())
+}
+
+pub(super) async fn master_loop(
+    handler: &mut RespHandler,
+    state: &ServerState,
+) -> anyhow::Result<()> {
+    let mut client = ClientState::new();
+
+    while let Some(frame) = handler.read_frame().await? {
+        commands::command_reply(frame, state, &mut client).await?;
     }
 
     Ok(())

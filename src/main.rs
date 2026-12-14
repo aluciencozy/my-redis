@@ -105,10 +105,16 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to listen on {address}"))?;
 
-    // if replica, perform handshake to establish master slave relation
-    let _master_stream = match &state.config.replicaof {
-        Some(master) => Some(handshake(master, state.config.port).await?),
-        None => None,
+    // if replica, perform handshake and establish master loop to receive writes from master
+    if let Some(master) = &state.config.replicaof {
+        let mut handler = handshake(master, state.config.port).await?;
+        let state = Arc::clone(&state);
+
+        tokio::spawn(async move {
+            if let Err(err) = replication::master_loop(&mut handler, &state).await {
+                eprintln!("master connection error: {err}");
+            }
+        });
     };
 
     loop {

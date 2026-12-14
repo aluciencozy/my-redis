@@ -1,4 +1,4 @@
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -127,9 +127,49 @@ impl RespHandler {
     pub(crate) async fn write_frame(&mut self, reply: &[u8]) -> std::io::Result<()> {
         self.stream.write_all(reply).await
     }
+
+    pub(crate) async fn read_rdb(&mut self) -> anyhow::Result<()> {
+        loop {
+            if let Some(next_pos) = parse_rdb(&self.pending)? {
+                self.pending.advance(next_pos);
+                return Ok(());
+            }
+
+            let bytes_read = self.stream.read_buf(&mut self.pending).await?;
+            if bytes_read == 0 {
+                anyhow::bail!("Master disconnected before completing the RDB transfer");
+            }
+        }
+    }
 }
 
 pub(crate) type ParseResult = Result<Option<(RespValue, usize)>, RespError>;
+
+fn parse_rdb(buf: &[u8]) -> Result<Option<usize>, RespError> {
+    let Some(&byte) = buf.first() else {
+        return Ok(None);
+    };
+
+    if byte != b'$' {
+        return Err(RespError::UnsupportedType(byte));
+    }
+
+    let Some((length, pos)) = parse_length(buf, 1)? else {
+        return Ok(None);
+    };
+
+    let Some(pos) = parse_crlf(buf, pos)? else {
+        return Ok(None);
+    };
+
+    let length = usize::try_from(length).map_err(|_| RespError::ExpectedLength)?;
+
+    if buf.len() - pos < length {
+        return Ok(None);
+    }
+
+    Ok(Some(pos + length))
+}
 
 pub(crate) fn parse_resp(buf: &[u8], pos: usize) -> ParseResult {
     let byte = match buf.get(pos) {
