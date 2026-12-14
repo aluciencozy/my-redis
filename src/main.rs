@@ -102,9 +102,10 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("failed to listen on {address}"))?;
 
     // if replica, perform handshake to establish master slave relation
-    if let Some(master) = &state.config.replicaof {
-        let _ = handshake(master).await;
-    }
+    let _master_stream = match &state.config.replicaof {
+        Some(master) => Some(handshake(master).await?),
+        None => None,
+    };
 
     loop {
         let (socket, _) = listener
