@@ -45,5 +45,20 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
         anyhow::bail!("Expected OK after REPLCONF capa, received {response:?}");
     }
 
+    let psync = RespValue::Array(vec![
+        RespValue::BulkString(b"PSYNC".to_vec()),
+        RespValue::BulkString(b"?".to_vec()),
+        RespValue::BulkString(b"-1".to_vec()),
+    ]);
+
+    handler.write_frame(&psync.encode()).await?;
+
+    let _response = handler.read_value().await?;
+
+    // ignore response for now
+    // if response != Some(RespValue::SimpleString(b"OK".to_vec())) {
+    //     anyhow::bail!("Expected OK after REPLCONF capa, received {response:?}");
+    // }
+
     Ok(handler)
 }
