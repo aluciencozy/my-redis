@@ -239,7 +239,7 @@ fn dispatch_command(
         _ => Err(CommandError::UnsupportedCommand),
     }?;
 
-    if is_write {
+    if is_write && state.config.replicaof.is_none() {
         replication::propagate(state, raw);
     }
 

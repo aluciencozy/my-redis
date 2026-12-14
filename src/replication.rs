@@ -92,11 +92,14 @@ pub(super) async fn master_loop(
     let mut client = ClientState::new();
 
     while let Some(frame) = handler.read_frame().await? {
+        let frame_len = frame.raw.len() as u64;
         let response = commands::command_reply(frame, state, &mut client).await?;
 
         if let CommandResponse::ReplicationAck(reply) = response {
             handler.write_frame(&reply.encode()).await?;
         }
+
+        state.replication.lock().unwrap().offset += frame_len;
     }
 
     Ok(())
@@ -110,4 +113,6 @@ pub(super) fn propagate(state: &ServerState, raw: Bytes) {
     replication
         .replicas
         .retain(|sender| sender.send(raw.clone()).is_ok());
+
+    replication.offset += raw.len() as u64;
 }
