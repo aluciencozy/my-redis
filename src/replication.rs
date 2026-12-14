@@ -1,6 +1,8 @@
+use bytes::Bytes;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
+use crate::ServerState;
 use crate::resp::RespHandler;
 use crate::{MasterAddress, resp::RespValue};
 
@@ -72,11 +74,21 @@ pub(super) async fn send_rdb(handler: &mut RespHandler) -> std::io::Result<()> {
 
 pub(super) async fn replica_loop(
     handler: &mut RespHandler,
-    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut rx: mpsc::UnboundedReceiver<Bytes>,
 ) -> std::io::Result<()> {
     while let Some(message) = rx.recv().await {
         handler.write_frame(&message).await?;
     }
 
     Ok(())
+}
+
+pub(super) fn propagate(state: &ServerState, raw: Bytes) {
+    let mut replication = state.replication.lock().unwrap();
+
+    // iterates over the replicas, if any failed to send then
+    // map the error to false and .retain removes the replica
+    replication
+        .replicas
+        .retain(|sender| sender.send(raw.clone()).is_ok());
 }

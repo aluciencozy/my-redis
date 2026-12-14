@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
+use bytes::Bytes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
@@ -37,7 +38,7 @@ impl Default for Config {
 struct ReplicationState {
     replication_id: String,
     offset: u64,
-    replicas: Vec<mpsc::UnboundedSender<Vec<u8>>>,
+    replicas: Vec<mpsc::UnboundedSender<Bytes>>,
 }
 
 struct ServerState {
@@ -143,7 +144,7 @@ async fn connection_loop(
     handler: &mut RespHandler,
 ) -> Result<(), HandlerError> {
     while let Some(frame) = handler.read_frame().await? {
-        match commands::command_reply(frame.value, state, client).await {
+        match commands::command_reply(frame, state, client).await {
             Ok(CommandResponse::Reply(reply)) => handler.write_frame(&reply.encode()).await?,
             Ok(CommandResponse::FullResync(reply)) => {
                 let (tx, rx) = mpsc::unbounded_channel();

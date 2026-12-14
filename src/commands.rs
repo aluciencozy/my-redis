@@ -3,14 +3,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::db::{Database, DatabaseError, ListEnd};
-use crate::resp::RespValue;
+use crate::resp::{Frame, RespValue};
 
-use crate::ServerState;
+use crate::{ServerState, replication};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum CommandError {
@@ -89,6 +90,7 @@ impl From<DatabaseError> for CommandError {
 pub(crate) struct Command {
     name: Vec<u8>,
     args: CommandArgs,
+    raw: Bytes,
 }
 
 impl Command {
@@ -136,13 +138,13 @@ pub(super) enum CommandResponse {
 }
 
 pub(super) async fn command_reply(
-    request: RespValue,
+    frame: Frame,
     state: &ServerState,
     client: &mut ClientState,
 ) -> Result<CommandResponse, CommandError> {
     use CommandResponse::{FullResync, Reply};
 
-    let command = parse_command(request)?;
+    let command = parse_command(frame)?;
 
     if command.name.eq_ignore_ascii_case(b"EXEC") {
         return exec(command.args, state, client).map(Reply);
@@ -177,8 +179,10 @@ pub(super) async fn command_reply(
     execute_command(command, state).await.map(Reply)
 }
 
-fn parse_command(request: RespValue) -> Result<Command, CommandError> {
-    let RespValue::Array(items) = request else {
+fn parse_command(frame: Frame) -> Result<Command, CommandError> {
+    let Frame { value, raw } = frame;
+
+    let RespValue::Array(items) = value else {
         return Err(CommandError::UnsupportedCommand);
     };
 
@@ -188,7 +192,7 @@ fn parse_command(request: RespValue) -> Result<Command, CommandError> {
         return Err(CommandError::UnsupportedCommand);
     };
 
-    Ok(Command { name, args })
+    Ok(Command { name, args, raw })
 }
 
 async fn execute_command(command: Command, state: &ServerState) -> Result<RespValue, CommandError> {
@@ -209,9 +213,11 @@ fn dispatch_command(
     state: &ServerState,
     db: &mut Database,
 ) -> Result<RespValue, CommandError> {
-    let Command { name, args } = command;
+    let is_write = command.is_write();
 
-    match name.as_slice() {
+    let Command { name, args, raw } = command;
+
+    let reply = match name.as_slice() {
         c if c.eq_ignore_ascii_case(b"REPLCONF") => replconf(args, state),
         c if c.eq_ignore_ascii_case(b"INFO") => info(args, state),
         c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
@@ -227,7 +233,13 @@ fn dispatch_command(
         c if c.eq_ignore_ascii_case(b"ECHO") => echo(args),
         c if c.eq_ignore_ascii_case(b"PING") => ping(args),
         _ => Err(CommandError::UnsupportedCommand),
+    }?;
+
+    if is_write {
+        replication::propagate(state, raw);
     }
+
+    Ok(reply)
 }
 
 fn psync(_args: CommandArgs, state: &ServerState) -> Result<RespValue, CommandError> {
@@ -729,8 +741,10 @@ mod tests {
         client: &mut ClientState,
         parts: &[&[u8]],
     ) -> Result<RespValue, CommandError> {
-        let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
-        match command_reply(request, state, client).await? {
+        let value = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
+        let raw = Bytes::from(value.encode());
+        let frame = Frame { value, raw };
+        match command_reply(frame, state, client).await? {
             CommandResponse::Reply(reply) => Ok(reply),
             CommandResponse::FullResync(_) => panic!("expected a regular command reply"),
         }
