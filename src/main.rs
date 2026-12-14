@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 use crate::commands::{ClientState, CommandResponse, clear_watch_state};
 use crate::db::Database;
@@ -36,6 +37,7 @@ impl Default for Config {
 struct ReplicationState {
     replication_id: String,
     offset: u64,
+    replicas: Vec<mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 struct ServerState {
@@ -93,6 +95,7 @@ async fn main() -> anyhow::Result<()> {
         replication: Mutex::new(ReplicationState {
             replication_id: "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb".to_string(),
             offset: 0,
+            replicas: Vec::new(),
         }),
     });
 
@@ -143,8 +146,14 @@ async fn connection_loop(
         match commands::command_reply(request, state, client).await {
             Ok(CommandResponse::Reply(reply)) => handler.write_frame(&reply.encode()).await?,
             Ok(CommandResponse::FullResync(reply)) => {
+                let (tx, rx) = mpsc::unbounded_channel();
+
+                state.replication.lock().unwrap().replicas.push(tx);
+
                 handler.write_frame(&reply.encode()).await?;
                 replication::send_rdb(handler).await?;
+
+                return Ok(replication::replica_loop(handler, rx).await?);
             }
             Err(error) => handler.write_frame(&error.into_reply().encode()).await?,
         }

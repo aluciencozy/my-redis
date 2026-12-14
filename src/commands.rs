@@ -91,6 +91,19 @@ pub(crate) struct Command {
     args: CommandArgs,
 }
 
+impl Command {
+    fn is_write(&self) -> bool {
+        match &self.name {
+            c if c.eq_ignore_ascii_case(b"INCR") => true,
+            c if c.eq_ignore_ascii_case(b"LPOP") => true,
+            c if c.eq_ignore_ascii_case(b"LPUSH") => true,
+            c if c.eq_ignore_ascii_case(b"RPUSH") => true,
+            c if c.eq_ignore_ascii_case(b"SET") => true,
+            _ => false,
+        }
+    }
+}
+
 type CommandArgs = std::vec::IntoIter<RespValue>;
 
 type Transaction = Option<Vec<Command>>;
@@ -698,6 +711,7 @@ mod tests {
             replication: Mutex::new(ReplicationState {
                 replication_id: "test-replication-id".to_owned(),
                 offset: 0,
+                replicas: Vec::new(),
             }),
         }
     }

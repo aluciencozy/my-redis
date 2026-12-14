@@ -1,4 +1,5 @@
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 
 use crate::resp::RespHandler;
 use crate::{MasterAddress, resp::RespValue};
@@ -55,11 +56,6 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
 
     let _response = handler.read_value().await?;
 
-    // ignore response for now
-    // if response != Some(RespValue::SimpleString(b"OK".to_vec())) {
-    //     anyhow::bail!("Expected OK after REPLCONF capa, received {response:?}");
-    // }
-
     Ok(handler)
 }
 
@@ -70,6 +66,17 @@ pub(super) async fn send_rdb(handler: &mut RespHandler) -> std::io::Result<()> {
 
     handler.write_frame(header.as_bytes()).await?;
     handler.write_frame(contents).await?;
+
+    Ok(())
+}
+
+pub(super) async fn replica_loop(
+    handler: &mut RespHandler,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) -> std::io::Result<()> {
+    while let Some(message) = rx.recv().await {
+        handler.write_frame(&message).await?;
+    }
 
     Ok(())
 }
