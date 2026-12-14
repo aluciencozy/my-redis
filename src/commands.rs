@@ -669,7 +669,7 @@ mod tests {
         parts: &[&[u8]],
     ) -> Result<RespValue, CommandError> {
         let request = RespValue::Array(parts.iter().map(|part| bulk(part)).collect());
-        command_reply(request, store, client).await
+        command_reply(request, store, client, &Config::default()).await
     }
 
     async fn queue_transaction(store: &Store, commands: &[&[&[u8]]]) -> ClientState {
@@ -905,7 +905,11 @@ mod tests {
             .await
             .unwrap();
         let (server_socket, _) = listener.accept().await.unwrap();
-        let connection = tokio::spawn(crate::handle_connection(server_socket, store.clone()));
+        let connection = tokio::spawn(crate::handle_connection(
+            server_socket,
+            store.clone(),
+            Arc::new(Config::default()),
+        ));
 
         let watch = RespValue::Array(vec![bulk(b"WATCH"), bulk(b"shared"), bulk(b"private")]);
         timeout(Duration::from_secs(1), async {
