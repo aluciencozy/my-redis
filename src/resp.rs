@@ -1,3 +1,4 @@
+use bytes::{Buf, BytesMut};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -92,32 +93,28 @@ pub(crate) enum HandlerError {
 #[derive(Debug)]
 pub(crate) struct RespHandler {
     stream: TcpStream,
-    pending: Vec<u8>,
+    pending: BytesMut,
 }
 
 impl RespHandler {
     pub(crate) fn new(stream: TcpStream) -> Self {
         RespHandler {
             stream,
-            pending: Vec::new(),
+            pending: BytesMut::with_capacity(512),
         }
     }
 
     pub(crate) async fn read_value(&mut self) -> Result<Option<RespValue>, HandlerError> {
         loop {
             if let Some((value, next_pos)) = parse_resp(&self.pending, 0)? {
-                self.pending.drain(..next_pos);
+                self.pending.advance(next_pos);
                 return Ok(Some(value));
             }
 
-            let mut chunk = [0u8; 512];
-
-            let bytes_read = self.stream.read(&mut chunk).await?;
+            let bytes_read = self.stream.read_buf(&mut self.pending).await?;
             if bytes_read == 0 {
                 return Ok(None);
             }
-
-            self.pending.extend_from_slice(&chunk[..bytes_read]);
         }
     }
 
