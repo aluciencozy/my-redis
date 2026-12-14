@@ -188,6 +188,7 @@ fn dispatch_command(
     let Command { name, args } = command;
 
     match name.as_slice() {
+        c if c.eq_ignore_ascii_case(b"REPLCONF") => replconf(args, state),
         c if c.eq_ignore_ascii_case(b"INFO") => info(args, state),
         c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
@@ -203,6 +204,12 @@ fn dispatch_command(
         c if c.eq_ignore_ascii_case(b"PING") => ping(args),
         _ => Err(CommandError::UnsupportedCommand),
     }
+}
+
+fn replconf(_args: CommandArgs, _state: &ServerState) -> Result<RespValue, CommandError> {
+    // handle arguments later
+
+    Ok(RespValue::SimpleString(b"OK".to_vec()))
 }
 
 fn info(args: CommandArgs, state: &ServerState) -> Result<RespValue, CommandError> {
