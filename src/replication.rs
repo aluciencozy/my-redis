@@ -3,7 +3,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::resp::RespHandler;
-use crate::{ClientState, ServerState, commands};
+use crate::{ClientState, CommandResponse, ServerState, commands};
 use crate::{MasterAddress, resp::RespValue};
 
 pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Result<RespHandler> {
@@ -92,7 +92,11 @@ pub(super) async fn master_loop(
     let mut client = ClientState::new();
 
     while let Some(frame) = handler.read_frame().await? {
-        commands::command_reply(frame, state, &mut client).await?;
+        let response = commands::command_reply(frame, state, &mut client).await?;
+
+        if let CommandResponse::ReplicationAck(reply) = response {
+            handler.write_frame(&reply.encode()).await?;
+        }
     }
 
     Ok(())

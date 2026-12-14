@@ -162,6 +162,9 @@ async fn connection_loop(
 
                 return Ok(replication::replica_loop(handler, rx).await?);
             }
+            Ok(CommandResponse::ReplicationAck(reply)) => {
+                handler.write_frame(&reply.encode()).await?
+            }
             Err(error) => handler.write_frame(&error.into_reply().encode()).await?,
         }
     }

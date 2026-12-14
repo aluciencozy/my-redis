@@ -135,6 +135,7 @@ impl ClientState {
 pub(super) enum CommandResponse {
     Reply(RespValue),
     FullResync(RespValue),
+    ReplicationAck(RespValue),
 }
 
 pub(super) async fn command_reply(
@@ -166,6 +167,10 @@ pub(super) async fn command_reply(
         queue.push(command);
 
         return Ok(Reply(RespValue::SimpleString(b"QUEUED".to_vec())));
+    }
+
+    if command.name.eq_ignore_ascii_case(b"REPLCONF") {
+        return replconf(command.args, state);
     }
 
     if command.name.eq_ignore_ascii_case(b"PSYNC") {
@@ -218,7 +223,6 @@ fn dispatch_command(
     let Command { name, args, raw } = command;
 
     let reply = match name.as_slice() {
-        c if c.eq_ignore_ascii_case(b"REPLCONF") => replconf(args, state),
         c if c.eq_ignore_ascii_case(b"INFO") => info(args, state),
         c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
@@ -255,10 +259,26 @@ fn psync(_args: CommandArgs, state: &ServerState) -> Result<RespValue, CommandEr
     Ok(RespValue::SimpleString(info))
 }
 
-fn replconf(_args: CommandArgs, _state: &ServerState) -> Result<RespValue, CommandError> {
-    // handle arguments later
+fn replconf(args: CommandArgs, state: &ServerState) -> Result<CommandResponse, CommandError> {
+    if let [
+        RespValue::BulkString(subcommand),
+        RespValue::BulkString(arg),
+    ] = args.as_slice()
+        && subcommand.eq_ignore_ascii_case(b"GETACK")
+        && arg == b"*"
+    {
+        let offset = state.replication.lock().unwrap().offset;
 
-    Ok(RespValue::SimpleString(b"OK".to_vec()))
+        return Ok(CommandResponse::ReplicationAck(RespValue::Array(vec![
+            RespValue::BulkString(b"REPLCONF".to_vec()),
+            RespValue::BulkString(b"ACK".to_vec()),
+            RespValue::BulkString(offset.to_string().into_bytes()),
+        ])));
+    }
+
+    Ok(CommandResponse::Reply(RespValue::SimpleString(
+        b"OK".to_vec(),
+    )))
 }
 
 fn info(args: CommandArgs, state: &ServerState) -> Result<RespValue, CommandError> {
@@ -745,7 +765,7 @@ mod tests {
         let raw = Bytes::from(value.encode());
         let frame = Frame { value, raw };
         match command_reply(frame, state, client).await? {
-            CommandResponse::Reply(reply) => Ok(reply),
+            CommandResponse::Reply(reply) | CommandResponse::ReplicationAck(reply) => Ok(reply),
             CommandResponse::FullResync(_) => panic!("expected a regular command reply"),
         }
     }
