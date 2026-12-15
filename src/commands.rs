@@ -119,6 +119,7 @@ pub(super) struct ClientState {
     transaction: Transaction,
     watched_keys: WatchedKeys,
     dirty: Arc<AtomicBool>,
+    last_write_offset: u64,
 }
 
 impl ClientState {
@@ -128,6 +129,7 @@ impl ClientState {
             transaction: None,
             watched_keys: HashSet::new(),
             dirty: Arc::new(AtomicBool::new(false)),
+            last_write_offset: 0,
         }
     }
 }
@@ -181,7 +183,7 @@ pub(super) async fn command_reply(
         return unwatch(command.args, &mut state.db.lock().unwrap(), client).map(Reply);
     }
 
-    execute_command(command, state).await.map(Reply)
+    execute_command(command, state, client).await.map(Reply)
 }
 
 fn parse_command(frame: Frame) -> Result<Command, CommandError> {
@@ -200,14 +202,22 @@ fn parse_command(frame: Frame) -> Result<Command, CommandError> {
     Ok(Command { name, args, raw })
 }
 
-async fn execute_command(command: Command, state: &ServerState) -> Result<RespValue, CommandError> {
+async fn execute_command(
+    command: Command,
+    state: &ServerState,
+    client: &mut ClientState,
+) -> Result<RespValue, CommandError> {
     if command.name.eq_ignore_ascii_case(b"BLPOP") {
         return blpop(command.args, &state.db).await;
     }
 
+    if command.name.eq_ignore_ascii_case(b"WAIT") {
+        return wait(command.args, state, client.last_write_offset).await;
+    }
+
     let mut db = state.db.lock().unwrap();
 
-    let reply = dispatch_command(command, state, &mut db);
+    let reply = dispatch_command(command, state, &mut db, client);
     db.flush_pending_waiters();
 
     reply
@@ -217,6 +227,7 @@ fn dispatch_command(
     command: Command,
     state: &ServerState,
     db: &mut Database,
+    client: &mut ClientState,
 ) -> Result<RespValue, CommandError> {
     let is_write = command.is_write();
 
@@ -240,10 +251,62 @@ fn dispatch_command(
     }?;
 
     if is_write && state.config.replicaof.is_none() {
-        replication::propagate(state, raw);
+        client.last_write_offset = replication::propagate(state, raw);
     }
 
     Ok(reply)
+}
+
+async fn wait(
+    args: CommandArgs,
+    state: &ServerState,
+    target_offset: u64,
+) -> Result<RespValue, CommandError> {
+    let (count, duration) = parse_wait_args(args)?;
+    let getack = Bytes::from_static(b"*3\r\n$8\r\nreplconf\r\n$6\r\ngetack\r\n$1\r\n*\r\n");
+
+    let deadline = duration.map(|duration| tokio::time::Instant::now() + duration);
+
+    {
+        let replication = state.replication.lock().unwrap();
+
+        let acknowledged = replication.acknowledged_count(target_offset);
+
+        if acknowledged >= count {
+            return Ok(RespValue::Integer(acknowledged as i64));
+        }
+    }
+
+    replication::propagate(state, getack);
+
+    loop {
+        let notified = state.replication_notify.notified();
+
+        let acknowledged = state
+            .replication
+            .lock()
+            .unwrap()
+            .acknowledged_count(target_offset);
+
+        if acknowledged >= count {
+            return Ok(RespValue::Integer(acknowledged as i64));
+        }
+
+        match deadline {
+            Some(deadline) => {
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    let acknowledged = state
+                        .replication
+                        .lock()
+                        .unwrap()
+                        .acknowledged_count(target_offset);
+
+                    return Ok(RespValue::Integer(acknowledged as i64));
+                }
+            }
+            None => notified.await,
+        }
+    }
 }
 
 fn psync(_args: CommandArgs, state: &ServerState) -> Result<RespValue, CommandError> {
@@ -433,7 +496,7 @@ fn exec(
     }
 
     for command in queue {
-        let reply = match dispatch_command(command, state, &mut db) {
+        let reply = match dispatch_command(command, state, &mut db, client) {
             Ok(reply) => reply,
             Err(error) => error.into_reply(),
         };
@@ -469,6 +532,26 @@ fn incr(mut args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandEr
     let value = db.incr(&key)?;
 
     Ok(RespValue::Integer(value))
+}
+
+fn parse_wait_args(mut args: CommandArgs) -> Result<(usize, Option<Duration>), CommandError> {
+    let (Some(RespValue::BulkString(count)), Some(RespValue::BulkString(millis)), None) =
+        (args.next(), args.next(), args.next())
+    else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    let count = std::str::from_utf8(&count)
+        .map_err(|_| CommandError::InvalidUtf8)?
+        .parse::<usize>()
+        .map_err(|_| CommandError::InvalidInteger)?;
+    let millis = std::str::from_utf8(&millis)
+        .map_err(|_| CommandError::InvalidUtf8)?
+        .parse::<u64>()
+        .map_err(|_| CommandError::InvalidTimeout)?;
+
+    let duration = (millis != 0).then(|| Duration::from_millis(millis));
+    Ok((count, duration))
 }
 
 fn parse_blpop_args(mut args: CommandArgs) -> Result<(Vec<u8>, Option<Duration>), CommandError> {
@@ -740,6 +823,7 @@ mod tests {
         ServerState {
             db: Mutex::new(Database::new()),
             config: Config::default(),
+            replication_notify: tokio::sync::Notify::new(),
             replication: Mutex::new(ReplicationState {
                 replication_id: "test-replication-id".to_owned(),
                 offset: 0,
@@ -1379,6 +1463,18 @@ mod tests {
             _ = reply => panic!("BLPOP returned before an item was available"),
             _ = std::future::ready(()) => {}
         }
+    }
+
+    #[test]
+    fn wait_parses_milliseconds_and_treats_zero_as_no_timeout() {
+        let args = vec![bulk(b"2"), bulk(b"500")].into_iter();
+        assert_eq!(
+            parse_wait_args(args),
+            Ok((2, Some(Duration::from_millis(500))))
+        );
+
+        let args = vec![bulk(b"3"), bulk(b"0")].into_iter();
+        assert_eq!(parse_wait_args(args), Ok((3, None)));
     }
 
     #[tokio::test]

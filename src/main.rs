@@ -1,10 +1,11 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::commands::{ClientState, CommandResponse, clear_watch_state};
 use crate::db::Database;
@@ -35,16 +36,34 @@ impl Default for Config {
     }
 }
 
+struct Replica {
+    sender: mpsc::UnboundedSender<Bytes>,
+    acknowledged_offset: Arc<AtomicU64>,
+}
+
 struct ReplicationState {
     replication_id: String,
     offset: u64,
-    replicas: Vec<mpsc::UnboundedSender<Bytes>>,
+    replicas: Vec<Replica>,
+}
+
+impl ReplicationState {
+    fn acknowledged_count(&self, target_offset: u64) -> usize {
+        self.replicas
+            .iter()
+            .filter(|r| {
+                !r.sender.is_closed()
+                    && r.acknowledged_offset.load(Ordering::Relaxed) >= target_offset
+            })
+            .count()
+    }
 }
 
 struct ServerState {
     db: Mutex<Database>,
     config: Config,
     replication: Mutex<ReplicationState>,
+    replication_notify: Notify,
 }
 
 #[tokio::main]
@@ -93,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(ServerState {
         db: Mutex::new(Database::new()),
         config,
+        replication_notify: Notify::new(),
         replication: Mutex::new(ReplicationState {
             replication_id: "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb".to_string(),
             offset: 0,
@@ -155,12 +175,24 @@ async fn connection_loop(
             Ok(CommandResponse::FullResync(reply)) => {
                 let (tx, rx) = mpsc::unbounded_channel();
 
-                state.replication.lock().unwrap().replicas.push(tx);
+                let replica = Replica {
+                    sender: tx,
+                    acknowledged_offset: Arc::new(AtomicU64::new(0)),
+                };
+
+                let acknowledged_offset = Arc::clone(&replica.acknowledged_offset);
+                state.replication.lock().unwrap().replicas.push(replica);
 
                 handler.write_frame(&reply.encode()).await?;
                 replication::send_rdb(handler).await?;
 
-                return Ok(replication::replica_loop(handler, rx).await?);
+                return replication::replica_loop(
+                    handler,
+                    rx,
+                    &acknowledged_offset,
+                    &state.replication_notify,
+                )
+                .await;
             }
             Ok(CommandResponse::ReplicationAck(reply)) => {
                 handler.write_frame(&reply.encode()).await?

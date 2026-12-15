@@ -1,8 +1,10 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use bytes::Bytes;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
-use crate::resp::RespHandler;
+use crate::resp::{HandlerError, RespHandler};
 use crate::{ClientState, CommandResponse, ServerState, commands};
 use crate::{MasterAddress, resp::RespValue};
 
@@ -77,12 +79,52 @@ pub(super) async fn send_rdb(handler: &mut RespHandler) -> std::io::Result<()> {
 pub(super) async fn replica_loop(
     handler: &mut RespHandler,
     mut rx: mpsc::UnboundedReceiver<Bytes>,
-) -> std::io::Result<()> {
-    while let Some(message) = rx.recv().await {
-        handler.write_frame(&message).await?;
+    acknowledged_offset: &AtomicU64,
+    replication_notify: &Notify,
+) -> Result<(), HandlerError> {
+    loop {
+        tokio::select! {
+            message = rx.recv() => {
+                let Some(message) = message else {
+                    return Ok(());
+                };
+
+                handler.write_frame(&message).await?;
+            },
+
+            frame = handler.read_frame() => {
+                let Some(frame) = frame? else {
+                    return Ok(());
+                };
+
+                if let Some(offset) = parse_ack(frame.value) {
+                    acknowledged_offset.fetch_max(offset, Ordering::Relaxed);
+                    replication_notify.notify_waiters();
+                }
+            },
+        }
+    }
+}
+
+fn parse_ack(value: RespValue) -> Option<u64> {
+    let RespValue::Array(items) = value else {
+        return None;
+    };
+
+    let [
+        RespValue::BulkString(command),
+        RespValue::BulkString(subcommand),
+        RespValue::BulkString(offset),
+    ] = items.as_slice()
+    else {
+        return None;
+    };
+
+    if !command.eq_ignore_ascii_case(b"REPLCONF") || !subcommand.eq_ignore_ascii_case(b"ACK") {
+        return None;
     }
 
-    Ok(())
+    std::str::from_utf8(offset).ok()?.parse().ok()
 }
 
 pub(super) async fn master_loop(
@@ -105,14 +147,57 @@ pub(super) async fn master_loop(
     Ok(())
 }
 
-pub(super) fn propagate(state: &ServerState, raw: Bytes) {
+pub(super) fn propagate(state: &ServerState, raw: Bytes) -> u64 {
     let mut replication = state.replication.lock().unwrap();
 
     // iterates over the replicas, if any failed to send then
     // map the error to false and .retain removes the replica
     replication
         .replicas
-        .retain(|sender| sender.send(raw.clone()).is_ok());
+        .retain(|replica| replica.sender.send(raw.clone()).is_ok());
 
     replication.offset += raw.len() as u64;
+
+    replication.offset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn replica_loop_keeps_the_highest_acknowledged_offset() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut replica = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut handler = RespHandler::new(stream);
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let offset = AtomicU64::new(0);
+
+        for value in ["31", "invalid", "12"] {
+            let ack = format!(
+                "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{value}\r\n",
+                value.len()
+            );
+            replica.write_all(ack.as_bytes()).await.unwrap();
+        }
+        replica.shutdown().await.unwrap();
+
+        let notify = Notify::new();
+        let notified = notify.notified();
+        timeout(
+            Duration::from_secs(1),
+            replica_loop(&mut handler, rx, &offset, &notify),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(offset.load(Ordering::Relaxed), 31);
+        timeout(Duration::from_secs(1), notified).await.unwrap();
+    }
 }
