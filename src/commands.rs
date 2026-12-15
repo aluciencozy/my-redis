@@ -1069,7 +1069,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn psync_sends_one_snapshot_before_the_next_reply() {
+    async fn psync_sends_one_snapshot_before_the_first_propagated_write() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
 
@@ -1078,22 +1078,14 @@ mod tests {
             .await
             .unwrap();
         let (server_socket, _) = listener.accept().await.unwrap();
+        let state = Arc::new(test_server_state());
+        let connection_state = Arc::clone(&state);
         let connection = tokio::spawn(async move {
-            crate::handle_connection(server_socket, &test_server_state()).await
+            crate::handle_connection(server_socket, &connection_state).await
         });
 
         let psync = RespValue::Array(vec![bulk(b"PSYNC"), bulk(b"?"), bulk(b"-1")]);
-        let ping = RespValue::Array(vec![bulk(b"PING")]);
         socket.write_all(&psync.encode()).await.unwrap();
-        socket.write_all(&ping.encode()).await.unwrap();
-        socket.shutdown().await.unwrap();
-
-        let mut received = Vec::new();
-        timeout(Duration::from_secs(1), socket.read_to_end(&mut received))
-            .await
-            .unwrap()
-            .unwrap();
-        connection.await.unwrap().unwrap();
 
         let snapshot = include_bytes!("../empty.rdb");
         let mut expected = format!(
@@ -1102,8 +1094,28 @@ mod tests {
         )
         .into_bytes();
         expected.extend_from_slice(snapshot);
-        expected.extend_from_slice(b"+PONG\r\n");
+        let mut received = vec![0; expected.len()];
+        timeout(Duration::from_secs(1), socket.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(received, expected);
+
+        run(&state, &[b"SET", b"foo", b"bar"]).await.unwrap();
+        let expected = b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n";
+        let mut received = vec![0; expected.len()];
+        timeout(Duration::from_secs(1), socket.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, expected);
+
+        drop(socket);
+        timeout(Duration::from_secs(1), connection)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
