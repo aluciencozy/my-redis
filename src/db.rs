@@ -73,6 +73,8 @@ impl Database {
             .insert(client_id, dirty);
     }
 
+    // All keys that one client watches share that client's dirty flag.
+    // A change to any one of those keys causes EXEC to abort.
     pub(super) fn mark_modified(&self, key: &[u8]) {
         let Some(client_dirty_by_id) = self.watched_keys.get(key) else {
             return;
@@ -107,20 +109,20 @@ impl Database {
             return;
         };
 
-        // While there are both items and waiting clients:
+        // Give the first item to the client that has waited the longest.
         while !list.is_empty() && !queue.is_empty() {
-            // Calling unwrap is safe in this instance
-            // We now both vectors contain an item and we are holding the mutex
+            // The loop checks both queues while we hold the database lock.
             let client = queue.pop_front().unwrap();
             let item = list.pop_front().unwrap();
 
-            // Send the item through the sender and push it back if sending fails
+            // If this client timed out, the send gives us the item back.
+            // Put it first so the next client gets it. If nobody else is
+            // waiting, the item stays in the list.
             if let Err(item) = client.send(item) {
                 list.push_front(item);
             }
         }
 
-        // Remove either vector if they are empty
         if list.is_empty() {
             self.entries.remove(key);
         }
@@ -131,6 +133,8 @@ impl Database {
     }
 
     pub(crate) fn flush_pending_waiters(&mut self) {
+        // Take the list of keys and leave an empty list in its place.
+        // This lets serve_waiters borrow the database for each key.
         let pending_keys = std::mem::take(&mut self.pending_waiter_keys);
 
         for key in pending_keys {
@@ -169,6 +173,7 @@ impl Database {
                         .checked_add(1)
                         .ok_or(DatabaseError::IntegerOverflow)?;
 
+                    // Update the value in place to keep the original expiration time.
                     entry.value = Value::String(num.to_string().into_bytes());
 
                     self.mark_modified(key);
@@ -177,7 +182,7 @@ impl Database {
                 }
                 Value::List(_) => Err(DatabaseError::WrongType),
             },
-            // If no entry exists for this key insert 1
+            // INCR treats a missing key as zero.
             None => {
                 self.set_string(key.to_vec(), "1".to_string().into_bytes(), None);
 
@@ -226,6 +231,7 @@ impl Database {
             self.entries.remove(key);
         }
 
+        // A count of zero removes nothing, so WATCH stays valid.
         if count != 0 {
             self.mark_modified(key);
         }
@@ -258,6 +264,7 @@ impl Database {
 
         let len = isize::try_from(list.len()).map_err(|_| DatabaseError::ListLengthOutOfRange)?;
 
+        // Negative indexes count from the end. For example, -1 is the last item.
         let start = if start < 0 {
             (len + start).max(0)
         } else {
@@ -306,6 +313,9 @@ impl Database {
 
         self.mark_modified(&key);
 
+        // Say EXEC runs RPUSH and then LPOP on the same key. If we gave
+        // the item to a waiting client now, what would LPOP get? Save the
+        // key and check the list again after the transaction finishes.
         if self.waiters.contains_key(&key) {
             self.pending_waiter_keys.push(key);
         }

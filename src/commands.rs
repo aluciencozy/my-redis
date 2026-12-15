@@ -119,6 +119,9 @@ pub(super) struct ClientState {
     transaction: Transaction,
     watched_keys: WatchedKeys,
     dirty: Arc<AtomicBool>,
+    // This is where the master's offset was right after this client's last write.
+    // If another client writes, the master moves ahead. That's fine. WAIT only
+    // needs to know if the replicas got this client's writes.
     last_write_offset: u64,
 }
 
@@ -165,6 +168,8 @@ pub(super) async fn command_reply(
         return watch(command.args, &state.db, client).map(Reply);
     }
 
+    // Keep the original bytes with each queued command. EXEC needs them
+    // to send successful writes to the replicas in order.
     if let Some(queue) = client.transaction.as_mut() {
         queue.push(command);
 
@@ -207,6 +212,8 @@ async fn execute_command(
     state: &ServerState,
     client: &mut ClientState,
 ) -> Result<RespValue, CommandError> {
+    // BLPOP and WAIT can pause this task. Other clients must still be able
+    // to change the database while this task waits.
     if command.name.eq_ignore_ascii_case(b"BLPOP") {
         return blpop(command.args, &state.db).await;
     }
@@ -251,6 +258,8 @@ fn dispatch_command(
     }?;
 
     if is_write && state.config.replicaof.is_none() {
+        // Queue the write while we still hold the database lock. This keeps
+        // the order of writes the same on the master and its replicas.
         client.last_write_offset = replication::propagate(state, raw);
     }
 
@@ -265,6 +274,8 @@ async fn wait(
     let (count, duration) = parse_wait_args(args)?;
     let getack = Bytes::from_static(b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n");
 
+    // If we restarted the timer after every ACK, WAIT could take longer
+    // than the client asked for.
     let deadline = duration.map(|duration| tokio::time::Instant::now() + duration);
 
     {
@@ -277,9 +288,13 @@ async fn wait(
         }
     }
 
+    // GETACK adds bytes to the replication stream. Keep the client's
+    // target at the end of its last write.
     replication::propagate(state, getack);
 
     loop {
+        // What if an ACK comes in right after we check the count? Create the
+        // future first so we still get that notification when we call await.
         let notified = state.replication_notify.notified();
 
         let acknowledged = state
@@ -310,7 +325,7 @@ async fn wait(
 }
 
 fn psync(_args: CommandArgs, state: &ServerState) -> Result<RespValue, CommandError> {
-    // handle arguments later
+    // TODO: Check the PSYNC arguments before starting a full sync.
     let replication_info = state.replication.lock().unwrap();
 
     let info = format!(
@@ -346,7 +361,7 @@ fn replconf(args: CommandArgs, state: &ServerState) -> Result<CommandResponse, C
 
 fn info(args: CommandArgs, state: &ServerState) -> Result<RespValue, CommandError> {
     if args.as_slice().is_empty() {
-        // handle no arguments later
+        // TODO: Handle INFO without section names.
         return Err(CommandError::WrongNumberOfArguments);
     }
 
@@ -390,7 +405,8 @@ pub(crate) fn clear_watch_state(db: &mut Database, client: &mut ClientState) {
     client.dirty.store(false, Ordering::Relaxed);
 }
 
-// Returns an OK simple string with no operations since exec already clears the watch state
+// EXEC clears the watches before it runs queued commands. A queued
+// UNWATCH only needs to check its arguments and return OK.
 fn unwatch_in_transaction(mut args: CommandArgs) -> Result<RespValue, CommandError> {
     let None = args.next() else {
         return Err(CommandError::WrongNumberOfArguments);
@@ -481,8 +497,11 @@ fn exec(
 
     let mut replies = Vec::with_capacity(queue.len());
 
+    // Hold one lock from the WATCH check through the last queued command.
+    // This prevents another client from changing the data between commands.
     let mut db = state.db.lock().unwrap();
 
+    // A watched key can expire even if no client reads it before EXEC.
     for key in &client.watched_keys {
         db.remove_if_expired(key);
     }
@@ -515,7 +534,7 @@ fn multi(mut args: CommandArgs, transaction: &mut Transaction) -> Result<RespVal
     };
 
     if transaction.is_some() {
-        // change to more accurate error later
+        // TODO: Return a specific error for a second MULTI in the same transaction.
         return Err(CommandError::UnsupportedCommand);
     };
 
@@ -575,6 +594,8 @@ fn parse_blpop_args(mut args: CommandArgs) -> Result<(Vec<u8>, Option<Duration>)
     Ok((key, duration))
 }
 
+// EXEC holds the database lock. If BLPOP waited here, how would another
+// client get the lock to push an item?
 fn blpop_nowait(args: CommandArgs, db: &mut Database) -> Result<RespValue, CommandError> {
     let (key, _) = parse_blpop_args(args)?;
 
@@ -594,10 +615,10 @@ async fn blpop(args: CommandArgs, store: &Mutex<Database>) -> Result<RespValue, 
     let (key, duration) = parse_blpop_args(args)?;
 
     let mut receiver = {
-        // Grab mutex guard
+        // Check the list and register the waiter under the same lock. Otherwise,
+        // a push could arrive between these steps and leave the client waiting.
         let mut db = store.lock().unwrap();
 
-        // Attempt immediate retrieval
         if let Some(mut items) = db.pop_front(&key, 1)?
             && let Some(item) = items.pop()
         {
@@ -607,25 +628,24 @@ async fn blpop(args: CommandArgs, store: &Mutex<Database>) -> Result<RespValue, 
             ]));
         }
 
-        // No items available. Register a waiting client
+        // The next push can send an item to this client through the channel.
         let (tx, rx) = oneshot::channel();
 
         db.register_waiter(key.clone(), tx);
 
         rx
     };
-    // Mutex guard dropped
 
-    // Wait until another client pushes an item
-    // The first error results from the duration timing out, we return a null array
-    // The second error results from the channel being closed, we return an error
+    // The lock is now free. Another client can push an item while we wait.
+    // A timeout returns a null array. A closed channel returns an error.
     let item = match duration {
         Some(duration) => match timeout(duration, &mut receiver).await {
             Ok(Ok(item)) => item,
             Ok(Err(_)) => return Err(CommandError::ChannelClosed),
             Err(_) => {
-                // Synchronize cancellation with delivery to prevent losing
-                // an item sent concurrently with the timeout.
+                // A push can send an item just as BLPOP times out. Take the lock and
+                // close the receiver so no more sends can succeed. Then check if we
+                // already got the item.
                 let mut db = store.lock().unwrap();
 
                 receiver.close();

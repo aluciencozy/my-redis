@@ -8,6 +8,8 @@ use crate::resp::{HandlerError, RespHandler};
 use crate::{ClientState, CommandResponse, ServerState, commands};
 use crate::{MasterAddress, resp::RespValue};
 
+// This runs on the replica. Keep the same connection for the handshake,
+// the RDB file, and all commands that follow.
 pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Result<RespHandler> {
     let stream = TcpStream::connect((master.host.as_str(), master.port)).await?;
     let mut handler = RespHandler::new(stream);
@@ -22,6 +24,8 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
         anyhow::bail!("Expected PONG, received {response:?}");
     }
 
+    // Tell the master which port this replica listens on. The master
+    // sends writes over the connection that the replica already opened.
     let listening_port = RespValue::Array(vec![
         RespValue::BulkString(b"REPLCONF".to_vec()),
         RespValue::BulkString(b"listening-port".to_vec()),
@@ -50,6 +54,7 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
         anyhow::bail!("Expected OK after REPLCONF capa, received {response:?}");
     }
 
+    // The replica has no saved position. PSYNC ? -1 requests a full copy.
     let psync = RespValue::Array(vec![
         RespValue::BulkString(b"PSYNC".to_vec()),
         RespValue::BulkString(b"?".to_vec()),
@@ -65,6 +70,8 @@ pub(super) async fn handshake(master: &MasterAddress, port: u16) -> anyhow::Resu
     Ok(handler)
 }
 
+// The master sends the length and then the file. The next command
+// starts immediately after the last byte of the file.
 pub(super) async fn send_rdb(handler: &mut RespHandler) -> std::io::Result<()> {
     let contents = include_bytes!("../empty.rdb");
 
@@ -76,6 +83,7 @@ pub(super) async fn send_rdb(handler: &mut RespHandler) -> std::io::Result<()> {
     Ok(())
 }
 
+// The master runs one copy of this loop for each connected replica.
 pub(super) async fn replica_loop(
     handler: &mut RespHandler,
     mut rx: mpsc::UnboundedReceiver<Bytes>,
@@ -83,6 +91,8 @@ pub(super) async fn replica_loop(
     replication_notify: &Notify,
 ) -> Result<(), HandlerError> {
     loop {
+        // A replica doesn't reply to every SET. If we waited for a reply
+        // after each write, we could get stuck here with more writes in rx.
         tokio::select! {
             message = rx.recv() => {
                 let Some(message) = message else {
@@ -97,6 +107,8 @@ pub(super) async fn replica_loop(
                     return Ok(());
                 };
 
+                // The replica may already be further ahead. This is the most
+                // it has confirmed so far. Update the count before waking WAIT.
                 if let Some(offset) = parse_ack(frame.value) {
                     acknowledged_offset.fetch_max(offset, Ordering::Relaxed);
                     replication_notify.notify_waiters();
@@ -127,6 +139,8 @@ fn parse_ack(value: RespValue) -> Option<u64> {
     std::str::from_utf8(offset).ok()?.parse().ok()
 }
 
+// This loop runs on the replica. Apply commands to its local database.
+// Only an ACK goes back to the master.
 pub(super) async fn master_loop(
     handler: &mut RespHandler,
     state: &ServerState,
@@ -141,6 +155,8 @@ pub(super) async fn master_loop(
             handler.write_frame(&reply.encode()).await?;
         }
 
+        // Say we've processed 31 bytes. We send ACK 31 first, then count
+        // GETACK itself. So the next ACK includes those extra 37 bytes.
         state.replication.lock().unwrap().offset += frame_len;
     }
 
@@ -150,8 +166,8 @@ pub(super) async fn master_loop(
 pub(super) fn propagate(state: &ServerState, raw: Bytes) -> u64 {
     let mut replication = state.replication.lock().unwrap();
 
-    // iterates over the replicas, if any failed to send then
-    // map the error to false and .retain removes the replica
+    // Each sender puts the same bytes in a separate queue. Cloning Bytes
+    // shares the data. Remove a sender if its receiver has closed.
     replication
         .replicas
         .retain(|replica| replica.sender.send(raw.clone()).is_ok());

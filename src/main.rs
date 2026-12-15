@@ -71,6 +71,8 @@ async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut config = Config::default();
 
+    // Read the port for this server. If --replicaof is set, also read
+    // the host and port of the master.
     while let Some(arg) = args.next() {
         match arg.to_str().context("expected a UTF-8 argument")? {
             "--port" => {
@@ -109,6 +111,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Each server has its own state. All tasks on that server share the state.
     let state = Arc::new(ServerState {
         db: Mutex::new(Database::new()),
         config,
@@ -125,9 +128,14 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to listen on {address}"))?;
 
-    // if replica, perform handshake and establish master loop to receive writes from master
+    // If this server is a replica, connect to the master first.
+    // The replica reads the RDB file from the master.
     if let Some(master) = &state.config.replicaof {
         let mut handler = handshake(master, state.config.port).await?;
+
+        // The master_loop task reads commands from the master.
+        // The main task can then accept client connections.
+        // Cloning the Arc lets both tasks use the same database.
         let state = Arc::clone(&state);
 
         tokio::spawn(async move {
@@ -137,12 +145,14 @@ async fn main() -> anyhow::Result<()> {
         });
     };
 
+    // Both the master and its replicas can accept client connections.
     loop {
         let (socket, _) = listener
             .accept()
             .await
             .context("failed to accept a connection")?;
 
+        // Start one task for each connection. Each task shares the server state.
         let state = Arc::clone(&state);
 
         tokio::spawn(async move {
@@ -159,6 +169,8 @@ async fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<(),
 
     let result = connection_loop(&mut client, state, &mut handler).await;
 
+    // Stop watching keys for this client if the client disconnects
+    // or the connection fails.
     clear_watch_state(&mut state.db.lock().unwrap(), &mut client);
 
     result
@@ -169,10 +181,16 @@ async fn connection_loop(
     state: &ServerState,
     handler: &mut RespHandler,
 ) -> Result<(), HandlerError> {
+    // Read one request at a time from this client.
     while let Some(frame) = handler.read_frame().await? {
         match commands::command_reply(frame, state, client).await {
+            // Send the reply to the client that sent the request.
             Ok(CommandResponse::Reply(reply)) => handler.write_frame(&reply.encode()).await?,
+
+            // The replica sent PSYNC to request a copy of the master's data.
             Ok(CommandResponse::FullResync(reply)) => {
+                // We're on the master here. Each replica gets its own tx and rx.
+                // Both stay on the master.
                 let (tx, rx) = mpsc::unbounded_channel();
 
                 let replica = Replica {
@@ -180,12 +198,21 @@ async fn connection_loop(
                     acknowledged_offset: Arc::new(AtomicU64::new(0)),
                 };
 
+                // Why clone the Arc? We move replica into the list below, but
+                // replica_loop still needs to update the same number that WAIT reads.
                 let acknowledged_offset = Arc::clone(&replica.acknowledged_offset);
+
+                // Save tx before sending the RDB file. This lets propagate() add
+                // commands to the queue while the master sends the file.
                 state.replication.lock().unwrap().replicas.push(replica);
 
+                // Send FULLRESYNC <id> <offset>. For now, the master sends
+                // an empty RDB file after this reply.
                 handler.write_frame(&reply.encode()).await?;
                 replication::send_rdb(handler).await?;
 
+                // This rx goes with this TCP connection. That's how we know which
+                // replica to send the bytes to. ACKs come back over the same socket.
                 return replication::replica_loop(
                     handler,
                     rx,
@@ -194,9 +221,13 @@ async fn connection_loop(
                 )
                 .await;
             }
+
+            // Reply to GETACK with the number of bytes this server has processed.
             Ok(CommandResponse::ReplicationAck(reply)) => {
                 handler.write_frame(&reply.encode()).await?
             }
+
+            // Send the error to the client. Then read the next request.
             Err(error) => handler.write_frame(&error.into_reply().encode()).await?,
         }
     }

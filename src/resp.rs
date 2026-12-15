@@ -34,6 +34,8 @@ impl RespValue {
                 let header = format!("*{}\r\n", vec.len());
                 buffer.extend_from_slice(header.as_bytes());
 
+                // Even a nested array writes into this same buffer. We only need
+                // to call encode() once for the whole reply.
                 for item in vec {
                     item.encode_into(buffer);
                 }
@@ -109,9 +111,14 @@ impl RespHandler {
         }
     }
 
+    // One TCP read can contain part of a frame or several frames.
+    // Check the bytes we already have before waiting for more.
     pub(crate) async fn read_frame(&mut self) -> Result<Option<Frame>, HandlerError> {
         loop {
             if let Some((value, next_pos)) = parse_resp(&self.pending, 0)? {
+                // If we got two commands in one read, split off just the first one.
+                // We can forward its bytes without copying them. The second command
+                // now starts at index 0 in pending.
                 let raw = self.pending.split_to(next_pos).freeze();
 
                 return Ok(Some(Frame { value, raw }));
@@ -131,6 +138,8 @@ impl RespHandler {
     pub(crate) async fn read_rdb(&mut self) -> anyhow::Result<()> {
         loop {
             if let Some(next_pos) = parse_rdb(&self.pending)? {
+                // We skip the snapshot because it's empty for now. The first SET
+                // could already be in the buffer right after it.
                 self.pending.advance(next_pos);
                 return Ok(());
             }
@@ -171,6 +180,8 @@ fn parse_rdb(buf: &[u8]) -> Result<Option<usize>, RespError> {
     Ok(Some(pos + length))
 }
 
+// On success, return the value and the position of the next byte.
+// Ok(None) means the parser needs more data.
 pub(crate) fn parse_resp(buf: &[u8], pos: usize) -> ParseResult {
     let byte = match buf.get(pos) {
         Some(byte) => *byte,
@@ -185,9 +196,8 @@ pub(crate) fn parse_resp(buf: &[u8], pos: usize) -> ParseResult {
     }
 }
 
-// when a later element is incomplete all previously parsed
-// elements are dropped.
-// todo: preserve previously parsed elements
+// If an item is incomplete, the next call parses the array again.
+// TODO: Keep the items that the parser already read.
 fn parse_array(buf: &[u8], pos: usize) -> ParseResult {
     let Some((payload_length, pos)) = parse_length(buf, pos)? else {
         return Ok(None);
@@ -220,6 +230,7 @@ fn parse_bulk_string(buf: &[u8], pos: usize) -> ParseResult {
         return Ok(None);
     };
 
+    // The data can contain CRLF. Use the byte count to find the end.
     let payload_end = payload_start + payload_length as usize;
 
     let Some(next_pos) = parse_crlf(buf, payload_end)? else {
