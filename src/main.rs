@@ -166,7 +166,11 @@ async fn main() -> anyhow::Result<()> {
     // Create the directory
     if config.appendonly {
         let path = config.dir.join(&config.appenddirname);
-        std::fs::create_dir_all(path)?;
+        std::fs::create_dir_all(&path)?;
+
+        let mut file = config.appendfilename.clone();
+        file.push(".1.incr.aof");
+        std::fs::File::create(path.join(file))?;
     }
 
     // Each server has its own state. All tasks on that server share the state.
