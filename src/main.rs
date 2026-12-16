@@ -109,6 +109,10 @@ async fn main() -> anyhow::Result<()> {
                     .next()
                     .context("--appenddirname requires a directory")?
                     .into();
+
+                if config.appenddirname.is_absolute() {
+                    bail!("--appenddirname cannot have an absolute path");
+                }
             }
             "--appendfilename" => {
                 config.appendfilename = args
@@ -157,6 +161,12 @@ async fn main() -> anyhow::Result<()> {
             }
             unknown_arg => bail!("unknown argument: {unknown_arg}"),
         }
+    }
+
+    // Create the directory
+    if config.appendonly {
+        let path = config.dir.join(&config.appenddirname);
+        std::fs::create_dir_all(path)?;
     }
 
     // Each server has its own state. All tasks on that server share the state.
