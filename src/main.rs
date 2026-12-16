@@ -163,7 +163,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Create the directory and file
+    // Create the directory and files
     if config.appendonly {
         let path = config.dir.join(&config.appenddirname);
         std::fs::create_dir_all(&path)?;
@@ -173,7 +173,12 @@ async fn main() -> anyhow::Result<()> {
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path.join(filename))?;
+            .open(path.join(&filename))?;
+
+        let mut manifest_filename = config.appendfilename.clone();
+        manifest_filename.push(".manifest");
+        let contents = format!("file {} seq 1 type i\n", filename.to_string_lossy());
+        std::fs::write(path.join(manifest_filename), contents)?;
     }
 
     // Each server has its own state. All tasks on that server share the state.
