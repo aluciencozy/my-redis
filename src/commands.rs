@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use crate::db::{Database, DatabaseError, ListEnd};
 use crate::resp::{Frame, RespValue};
 
-use crate::{ServerState, replication};
+use crate::{AppendFSync, Config, ServerState, replication};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum CommandError {
@@ -241,6 +241,7 @@ fn dispatch_command(
     let Command { name, args, raw } = command;
 
     let reply = match name.as_slice() {
+        c if c.eq_ignore_ascii_case(b"CONFIG") => config(args, &state.config),
         c if c.eq_ignore_ascii_case(b"INFO") => info(args, state),
         c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
         c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
@@ -264,6 +265,56 @@ fn dispatch_command(
     }
 
     Ok(reply)
+}
+
+fn config(mut args: CommandArgs, config: &Config) -> Result<RespValue, CommandError> {
+    let (Some(RespValue::BulkString(subcommand)), Some(RespValue::BulkString(key)), None) =
+        (args.next(), args.next(), args.next())
+    else {
+        return Err(CommandError::WrongNumberOfArguments);
+    };
+
+    if !subcommand.eq_ignore_ascii_case(b"GET") {
+        return Err(CommandError::UnsupportedCommand);
+    }
+
+    let (name, value) = match key.to_ascii_lowercase().as_slice() {
+        b"dir" => ("dir", config.dir.as_os_str().as_encoded_bytes().to_vec()),
+        b"appenddirname" => (
+            "appenddirname",
+            config.appenddirname.as_os_str().as_encoded_bytes().to_vec(),
+        ),
+        b"appendfilename" => (
+            "appendfilename",
+            config.appendfilename.as_encoded_bytes().to_vec(),
+        ),
+        b"appendonly" => {
+            let value = if config.appendonly { "yes" } else { "no" };
+            ("appendonly", value.as_bytes().to_vec())
+        }
+        b"appendfsync" => {
+            let value = match config.appendfsync {
+                AppendFSync::Always => "always",
+                AppendFSync::EverySec => "everysec",
+                AppendFSync::No => "no",
+            };
+            ("appendfsync", value.as_bytes().to_vec())
+        }
+        b"port" => ("port", config.port.to_string().into_bytes()),
+        b"replicaof" => {
+            let value = match &config.replicaof {
+                Some(master) => format!("{} {}", master.host, master.port),
+                None => String::new(),
+            };
+            ("replicaof", value.into_bytes())
+        }
+        _ => return Ok(RespValue::Array(Vec::new())),
+    };
+
+    Ok(RespValue::Array(vec![
+        RespValue::BulkString(name.as_bytes().to_vec()),
+        RespValue::BulkString(value),
+    ]))
 }
 
 async fn wait(
@@ -837,12 +888,12 @@ fn ping(mut args: CommandArgs) -> Result<RespValue, CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, ReplicationState};
+    use crate::ReplicationState;
 
     fn test_server_state() -> ServerState {
         ServerState {
             db: Mutex::new(Database::new()),
-            config: Config::default(),
+            config: Config::new().unwrap(),
             replication_notify: tokio::sync::Notify::new(),
             replication: Mutex::new(ReplicationState {
                 replication_id: "test-replication-id".to_owned(),

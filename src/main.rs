@@ -1,4 +1,6 @@
+use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,17 +24,33 @@ struct MasterAddress {
     port: u16,
 }
 
+enum AppendFSync {
+    EverySec,
+    Always,
+    No,
+}
+
 struct Config {
     port: u16,
     replicaof: Option<MasterAddress>,
+    dir: PathBuf,
+    appendonly: bool,
+    appenddirname: PathBuf,
+    appendfilename: OsString,
+    appendfsync: AppendFSync,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
+impl Config {
+    fn new() -> anyhow::Result<Self> {
+        Ok(Self {
             port: 6379,
             replicaof: None,
-        }
+            dir: std::env::current_dir().context("failed to read the working directory")?,
+            appendonly: false,
+            appenddirname: PathBuf::from("appendonlydir"),
+            appendfilename: OsString::from("appendonly.aof"),
+            appendfsync: AppendFSync::EverySec,
+        })
     }
 }
 
@@ -69,7 +87,7 @@ struct ServerState {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let mut config = Config::default();
+    let mut config = Config::new()?;
 
     // Read the port for this server. If --replicaof is set, also read
     // the host and port of the master.
