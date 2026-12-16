@@ -89,8 +89,7 @@ async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut config = Config::new()?;
 
-    // Read the port for this server. If --replicaof is set, also read
-    // the host and port of the master.
+    // Start with the defaults and replace only the settings the user gives us.
     while let Some(arg) = args.next() {
         match arg.to_str().context("expected a UTF-8 argument")? {
             "--port" => {
@@ -101,6 +100,37 @@ async fn main() -> anyhow::Result<()> {
                     .trim()
                     .parse::<u16>()
                     .with_context(|| format!("invalid port number {value:?}"))?;
+            }
+            "--dir" => {
+                config.dir = args.next().context("--dir requires a directory")?.into();
+            }
+            "--appenddirname" => {
+                config.appenddirname = args
+                    .next()
+                    .context("--appenddirname requires a directory")?
+                    .into();
+            }
+            "--appendfilename" => {
+                config.appendfilename = args
+                    .next()
+                    .context("--appendfilename requires a filename")?;
+            }
+            "--appendonly" => {
+                let value = args.next().context("--appendonly requires yes or no")?;
+                config.appendonly = match value.to_ascii_lowercase().to_str() {
+                    Some("yes") => true,
+                    Some("no") => false,
+                    _ => bail!("--appendonly requires yes or no"),
+                };
+            }
+            "--appendfsync" => {
+                let value = args.next().context("--appendfsync requires a policy")?;
+                config.appendfsync = match value.to_ascii_lowercase().to_str() {
+                    Some("always") => AppendFSync::Always,
+                    Some("everysec") => AppendFSync::EverySec,
+                    Some("no") => AppendFSync::No,
+                    _ => bail!("--appendfsync requires always, everysec, or no"),
+                };
             }
             "--replicaof" => {
                 let value = args
