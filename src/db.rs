@@ -6,29 +6,22 @@ use std::{
     time::Instant,
 };
 
-use bytes::Bytes;
 use thiserror::Error;
 use tokio::sync::oneshot;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub(super) enum DatabaseError {
-    #[error("wrong type")]
+    #[error("WRONGTYPE Operation against a key holding the wrong kind of value")]
     WrongType,
 
-    #[error("list length out of range")]
+    #[error("ERR list length out of range")]
     ListLengthOutOfRange,
 
-    #[error("integer overflow")]
+    #[error("ERR increment or decrement would overflow")]
     IntegerOverflow,
 
-    #[error("invalid integer")]
+    #[error("ERR value is not an integer or out of range")]
     InvalidInteger,
-
-    #[error("no aof file")]
-    NoAofFile,
-
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
 }
 
 enum Value {
@@ -90,12 +83,10 @@ impl Database {
             .insert(client_id, dirty);
     }
 
-    pub(crate) fn write_to_aof(&mut self, raw: &[u8]) -> Result<(), DatabaseError> {
-        let Some(aof) = &mut self.aof else {
-            return Err(DatabaseError::NoAofFile);
-        };
-
-        aof.write_all(raw)?;
+    pub(crate) fn write_to_aof(&mut self, raw: &[u8]) -> std::io::Result<()> {
+        if let Some(aof) = &mut self.aof {
+            aof.write_all(raw)?;
+        }
         Ok(())
     }
 

@@ -13,87 +13,51 @@ use crate::resp::{Frame, RespValue};
 
 use crate::{AppendFSync, Config, ServerState, replication};
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub(super) enum CommandError {
-    #[error("wrong number of arguments")]
+    #[error("ERR wrong number of arguments")]
     WrongNumberOfArguments,
 
-    #[error("unsupported command")]
+    #[error("ERR unsupported command")]
     UnsupportedCommand,
 
-    #[error("wrong type")]
+    #[error("WRONGTYPE Operation against a key holding the wrong kind of value")]
     WrongType,
 
-    #[error("invalid UTF-8")]
+    #[error("ERR invalid UTF-8")]
     InvalidUtf8,
 
-    #[error("invalid integer")]
+    #[error("ERR value is not an integer or out of range")]
     InvalidInteger,
 
-    #[error("invalid expire time in 'set' command")]
+    #[error("ERR invalid expire time in 'set' command")]
     InvalidExpireTime,
 
-    #[error("list length out of range")]
-    ListLengthOutOfRange,
-
-    #[error("blocking response channel closed")]
+    #[error("ERR blocking response channel closed")]
     ChannelClosed,
 
-    #[error("invalid timeout given")]
+    #[error("ERR invalid timeout given")]
     InvalidTimeout,
 
-    #[error("integer overflow")]
-    IntegerOverflow,
-
-    #[error("exec without multi")]
+    #[error("ERR EXEC without MULTI")]
     ExecWithoutMulti,
 
-    #[error("discard without multi")]
+    #[error("ERR DISCARD without MULTI")]
     DiscardWithoutMulti,
 
-    #[error("watch inside multi")]
+    #[error("ERR WATCH inside MULTI is not allowed")]
     WatchInsideMulti,
 
-    #[error("no aof file")]
-    NoAofFile,
+    #[error("ERR failed to write to append-only file")]
+    AofWriteFailed,
 
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Database(#[from] DatabaseError),
 }
 
 impl CommandError {
     pub(super) fn into_reply(self) -> RespValue {
-        let message: &[u8] = match self {
-            Self::WrongNumberOfArguments => b"ERR wrong number of arguments",
-            Self::UnsupportedCommand => b"ERR unsupported command",
-            Self::WrongType => b"WRONGTYPE Operation against a key holding the wrong kind of value",
-            Self::InvalidUtf8 => b"ERR invalid UTF-8",
-            Self::InvalidInteger => b"ERR value is not an integer or out of range",
-            Self::InvalidExpireTime => b"ERR invalid expire time in 'set' command",
-            Self::ListLengthOutOfRange => b"ERR list length out of range",
-            Self::ChannelClosed => b"ERR blocking response channel closed",
-            Self::InvalidTimeout => b"ERR invalid timeout given",
-            Self::IntegerOverflow => b"ERR increment or decrement would overflow",
-            Self::ExecWithoutMulti => b"ERR EXEC without MULTI",
-            Self::DiscardWithoutMulti => b"ERR DISCARD without MULTI",
-            Self::WatchInsideMulti => b"ERR WATCH inside MULTI is not allowed",
-            Self::NoAofFile => b"ERR no aof file",
-            Self::Io(_) => b"ERR io error",
-        };
-        RespValue::Error(message.to_vec())
-    }
-}
-
-impl From<DatabaseError> for CommandError {
-    fn from(error: DatabaseError) -> Self {
-        match error {
-            DatabaseError::WrongType => Self::WrongType,
-            DatabaseError::ListLengthOutOfRange => Self::ListLengthOutOfRange,
-            DatabaseError::InvalidInteger => Self::InvalidInteger,
-            DatabaseError::IntegerOverflow => Self::IntegerOverflow,
-            DatabaseError::NoAofFile => Self::NoAofFile,
-            DatabaseError::Io(e) => Self::Io(e),
-        }
+        RespValue::Error(self.to_string().into_bytes())
     }
 }
 
@@ -269,10 +233,10 @@ fn dispatch_command(
     }?;
 
     if is_write {
-        // Write to aof if appendonly
-        if state.config.appendonly {
-            db.write_to_aof(&raw)?;
-        }
+        db.write_to_aof(&raw).map_err(|error| {
+            eprintln!("Failed to append command to AOF: {error}");
+            CommandError::AofWriteFailed
+        })?;
 
         // If this is a master server.
         if state.config.replicaof.is_none() {
@@ -1101,11 +1065,11 @@ mod tests {
 
         assert_eq!(
             run(&state, &[b"INCR", b"string"]).await,
-            Err(CommandError::InvalidInteger)
+            Err(CommandError::Database(DatabaseError::InvalidInteger))
         );
         assert_eq!(
             run(&state, &[b"LPUSH", b"string", b"item"]).await,
-            Err(CommandError::WrongType)
+            Err(CommandError::Database(DatabaseError::WrongType))
         );
         assert_eq!(
             run(&state, &[b"LPOP", b"list", b"0"]).await,
@@ -1506,7 +1470,7 @@ mod tests {
 
         assert_eq!(
             run(&state, &[b"INCR", b"key"]).await,
-            Err(CommandError::InvalidInteger)
+            Err(CommandError::Database(DatabaseError::InvalidInteger))
         );
         assert_eq!(run(&state, &[b"GET", b"key"]).await, Ok(bulk(b"hello")));
     }
@@ -1521,7 +1485,7 @@ mod tests {
 
         assert_eq!(
             run(&state, &[b"INCR", b"key"]).await,
-            Err(CommandError::IntegerOverflow)
+            Err(CommandError::Database(DatabaseError::IntegerOverflow))
         );
         assert_eq!(
             run(&state, &[b"GET", b"key"]).await,
@@ -1536,7 +1500,7 @@ mod tests {
 
         assert_eq!(
             run(&state, &[b"INCR", b"key"]).await,
-            Err(CommandError::WrongType)
+            Err(CommandError::Database(DatabaseError::WrongType))
         );
         assert_eq!(run(&state, &[b"LPOP", b"key"]).await, Ok(bulk(b"5")));
     }
@@ -1855,7 +1819,7 @@ mod tests {
 
         assert_eq!(
             run(&state, &[b"LPUSH", b"key", b"item"]).await,
-            Err(CommandError::WrongType)
+            Err(CommandError::Database(DatabaseError::WrongType))
         );
     }
 
