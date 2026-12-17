@@ -90,12 +90,12 @@ impl Database {
             .insert(client_id, dirty);
     }
 
-    pub(crate) fn write_to_aof(&mut self, raw: Bytes) -> Result<(), DatabaseError> {
+    pub(crate) fn write_to_aof(&mut self, raw: &[u8]) -> Result<(), DatabaseError> {
         let Some(aof) = &mut self.aof else {
             return Err(DatabaseError::NoAofFile);
         };
 
-        aof.write_all(&raw)?;
+        aof.write_all(raw)?;
         Ok(())
     }
 

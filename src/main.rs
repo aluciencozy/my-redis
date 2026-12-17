@@ -170,7 +170,7 @@ async fn main() -> anyhow::Result<()> {
 
         let mut filename = config.appendfilename.clone();
         filename.push(".1.incr.aof");
-        std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path.join(&filename))?;
@@ -180,12 +180,7 @@ async fn main() -> anyhow::Result<()> {
         let contents = format!("file {} seq 1 type i\n", filename.to_string_lossy());
         std::fs::write(path.join(manifest_filename), contents)?;
 
-        Database::new_with_aof(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path.join(filename))?,
-        )
+        Database::new_with_aof(file)
     } else {
         Database::new()
     };

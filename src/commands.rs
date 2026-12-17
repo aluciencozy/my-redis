@@ -271,14 +271,7 @@ fn dispatch_command(
     if is_write {
         // Write to aof if appendonly
         if state.config.appendonly {
-            loop {
-                let res = db.write_to_aof(raw.clone());
-
-                match res {
-                    Err(DatabaseError::Io(_)) => continue,
-                    _ => break,
-                };
-            }
+            db.write_to_aof(&raw)?;
         }
 
         // If this is a master server.
