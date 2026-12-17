@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, exists};
 
 use crate::Config;
 
@@ -6,9 +6,15 @@ pub(super) fn open_aof(config: &Config) -> anyhow::Result<File> {
     let path = config.dir.join(&config.appenddirname);
     fs::create_dir_all(&path)?;
 
+    let mut open_options = OpenOptions::new();
     let mut filename = config.appendfilename.clone();
     filename.push(".1.incr.aof");
-    let file = OpenOptions::new()
+
+    if exists(path.join(&filename))? {
+        todo!()
+    }
+
+    let file = open_options
         .create(true)
         .append(true)
         .open(path.join(&filename))?;
