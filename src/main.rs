@@ -163,8 +163,8 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Create the directory and files
-    if config.appendonly {
+    // Create the directory and files and add it to the server's database.
+    let db = if config.appendonly {
         let path = config.dir.join(&config.appenddirname);
         std::fs::create_dir_all(&path)?;
 
@@ -179,11 +179,22 @@ async fn main() -> anyhow::Result<()> {
         manifest_filename.push(".manifest");
         let contents = format!("file {} seq 1 type i\n", filename.to_string_lossy());
         std::fs::write(path.join(manifest_filename), contents)?;
-    }
+
+        Database::new_with_aof(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path.join(filename))?,
+        )
+    } else {
+        Database::new()
+    };
+
+    let db = Mutex::new(db);
 
     // Each server has its own state. All tasks on that server share the state.
     let state = Arc::new(ServerState {
-        db: Mutex::new(Database::new()),
+        db,
         config,
         replication_notify: Notify::new(),
         replication: Mutex::new(ReplicationState {

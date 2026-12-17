@@ -13,7 +13,7 @@ use crate::resp::{Frame, RespValue};
 
 use crate::{AppendFSync, Config, ServerState, replication};
 
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub(super) enum CommandError {
     #[error("wrong number of arguments")]
     WrongNumberOfArguments,
@@ -53,6 +53,12 @@ pub(super) enum CommandError {
 
     #[error("watch inside multi")]
     WatchInsideMulti,
+
+    #[error("no aof file")]
+    NoAofFile,
+
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 impl CommandError {
@@ -71,6 +77,8 @@ impl CommandError {
             Self::ExecWithoutMulti => b"ERR EXEC without MULTI",
             Self::DiscardWithoutMulti => b"ERR DISCARD without MULTI",
             Self::WatchInsideMulti => b"ERR WATCH inside MULTI is not allowed",
+            Self::NoAofFile => b"ERR no aof file",
+            Self::Io(_) => b"ERR io error",
         };
         RespValue::Error(message.to_vec())
     }
@@ -83,6 +91,8 @@ impl From<DatabaseError> for CommandError {
             DatabaseError::ListLengthOutOfRange => Self::ListLengthOutOfRange,
             DatabaseError::InvalidInteger => Self::InvalidInteger,
             DatabaseError::IntegerOverflow => Self::IntegerOverflow,
+            DatabaseError::NoAofFile => Self::NoAofFile,
+            DatabaseError::Io(e) => Self::Io(e),
         }
     }
 }
@@ -258,10 +268,25 @@ fn dispatch_command(
         _ => Err(CommandError::UnsupportedCommand),
     }?;
 
-    if is_write && state.config.replicaof.is_none() {
-        // Queue the write while we still hold the database lock. This keeps
-        // the order of writes the same on the master and its replicas.
-        client.last_write_offset = replication::propagate(state, raw);
+    if is_write {
+        // Write to aof if appendonly
+        if state.config.appendonly {
+            loop {
+                let res = db.write_to_aof(raw.clone());
+
+                match res {
+                    Err(DatabaseError::Io(_)) => continue,
+                    _ => break,
+                };
+            }
+        }
+
+        // If this is a master server.
+        if state.config.replicaof.is_none() {
+            // Queue the write while we still hold the database lock. This keeps
+            // the order of writes the same on the master and its replicas.
+            client.last_write_offset = replication::propagate(state, raw);
+        }
     }
 
     Ok(reply)

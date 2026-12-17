@@ -1,13 +1,16 @@
 use std::{
     collections::{HashMap, VecDeque},
+    fs::File,
+    io::Write,
     sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
+use bytes::Bytes;
 use thiserror::Error;
 use tokio::sync::oneshot;
 
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub(super) enum DatabaseError {
     #[error("wrong type")]
     WrongType,
@@ -20,6 +23,12 @@ pub(super) enum DatabaseError {
 
     #[error("invalid integer")]
     InvalidInteger,
+
+    #[error("no aof file")]
+    NoAofFile,
+
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 enum Value {
@@ -54,11 +63,19 @@ pub(crate) struct Database {
     waiters: Waiters,
     pending_waiter_keys: Vec<Vec<u8>>,
     watched_keys: HashMap<Vec<u8>, HashMap<u64, Arc<AtomicBool>>>,
+    aof: Option<File>,
 }
 
 impl Database {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn new_with_aof(aof: File) -> Self {
+        Self {
+            aof: Some(aof),
+            ..Default::default()
+        }
     }
 
     pub(super) fn register_watcher(
@@ -71,6 +88,15 @@ impl Database {
             .entry(key)
             .or_default()
             .insert(client_id, dirty);
+    }
+
+    pub(crate) fn write_to_aof(&mut self, raw: Bytes) -> Result<(), DatabaseError> {
+        let Some(aof) = &mut self.aof else {
+            return Err(DatabaseError::NoAofFile);
+        };
+
+        aof.write_all(&raw)?;
+        Ok(())
     }
 
     // All keys that one client watches share that client's dirty flag.
