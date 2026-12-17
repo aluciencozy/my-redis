@@ -14,6 +14,7 @@ use crate::db::Database;
 use crate::replication::handshake;
 use crate::resp::{HandlerError, RespHandler};
 
+mod aof;
 mod commands;
 mod db;
 mod replication;
@@ -163,24 +164,8 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Create the directory and files and add it to the server's database.
     let db = if config.appendonly {
-        let path = config.dir.join(&config.appenddirname);
-        std::fs::create_dir_all(&path)?;
-
-        let mut filename = config.appendfilename.clone();
-        filename.push(".1.incr.aof");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path.join(&filename))?;
-
-        let mut manifest_filename = config.appendfilename.clone();
-        manifest_filename.push(".manifest");
-        let contents = format!("file {} seq 1 type i\n", filename.to_string_lossy());
-        std::fs::write(path.join(manifest_filename), contents)?;
-
-        Database::new_with_aof(file)
+        Database::new_with_aof(aof::open_aof(&config)?)
     } else {
         Database::new()
     };
