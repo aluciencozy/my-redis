@@ -164,17 +164,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let db = if config.appendonly {
-        Database::new_with_aof(aof::open_aof(&config)?)
-    } else {
-        Database::new()
-    };
-
-    let db = Mutex::new(db);
-
     // Each server has its own state. All tasks on that server share the state.
     let state = Arc::new(ServerState {
-        db,
+        db: Mutex::new(Database::new()),
         config,
         replication_notify: Notify::new(),
         replication: Mutex::new(ReplicationState {
@@ -183,6 +175,12 @@ async fn main() -> anyhow::Result<()> {
             replicas: Vec::new(),
         }),
     });
+
+    if state.config.appendonly {
+        // Attach the file after replay so we don't append the same commands again.
+        let file = aof::open_aof(&state).await?;
+        state.db.lock().unwrap().attach_aof(file);
+    }
 
     let address = SocketAddr::from(([127, 0, 0, 1], state.config.port));
     let listener = TcpListener::bind(address)

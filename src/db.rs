@@ -64,11 +64,8 @@ impl Database {
         Self::default()
     }
 
-    pub(crate) fn new_with_aof(aof: File) -> Self {
-        Self {
-            aof: Some(aof),
-            ..Default::default()
-        }
+    pub(crate) fn attach_aof(&mut self, file: File) {
+        self.aof = Some(file);
     }
 
     pub(super) fn register_watcher(
@@ -87,6 +84,7 @@ impl Database {
         if let Some(aof) = &mut self.aof {
             aof.write_all(raw)?;
         }
+
         Ok(())
     }
 
