@@ -1,4 +1,4 @@
-# my-redis
+# redis-server-rs
 
 I implemented a subset of Redis in Rust using Tokio. This was my second Rust
 project. I wanted to get more comfortable with ownership and learn how to

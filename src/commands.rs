@@ -933,7 +933,7 @@ mod tests {
         let mut state = test_server_state();
         state.config.appendonly = true;
         state.config.dir =
-            std::env::temp_dir().join(format!("my-redis-{test}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("redis-server-rs-{test}-{}", std::process::id()));
         std::fs::create_dir(&state.config.dir).unwrap();
         state
     }

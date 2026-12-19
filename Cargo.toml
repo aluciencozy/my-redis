@@ -1,9 +1,9 @@
 [package]
-name = "my-redis"
+name = "redis-server-rs"
 version = "0.1.0"
 authors = ["aluciencozy"]
 description = "A Redis-compatible server built with Rust and Tokio"
-repository = "https://github.com/aluciencozy/my-redis"
+repository = "https://github.com/aluciencozy/redis-server-rs"
 edition = "2024"
 
 [dependencies]
