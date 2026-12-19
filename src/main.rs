@@ -178,7 +178,7 @@ async fn main() -> anyhow::Result<()> {
 
     if state.config.appendonly {
         // Attach the file after replay so we don't append the same commands again.
-        let file = aof::open_aof(&state).await?;
+        let file = aof::open_aof(&state)?;
         state.db.lock().unwrap().attach_aof(file);
     }
 

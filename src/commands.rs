@@ -214,23 +214,7 @@ fn dispatch_command(
 
     let Command { name, args, raw } = command;
 
-    let reply = match name.as_slice() {
-        c if c.eq_ignore_ascii_case(b"CONFIG") => config(args, &state.config),
-        c if c.eq_ignore_ascii_case(b"INFO") => info(args, state),
-        c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
-        c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
-        c if c.eq_ignore_ascii_case(b"BLPOP") => blpop_nowait(args, db),
-        c if c.eq_ignore_ascii_case(b"LPOP") => lpop(args, db),
-        c if c.eq_ignore_ascii_case(b"LLEN") => llen(args, db),
-        c if c.eq_ignore_ascii_case(b"LPUSH") => push_list(args, db, ListEnd::Front),
-        c if c.eq_ignore_ascii_case(b"LRANGE") => lrange(args, db),
-        c if c.eq_ignore_ascii_case(b"RPUSH") => push_list(args, db, ListEnd::Back),
-        c if c.eq_ignore_ascii_case(b"SET") => set(args, db),
-        c if c.eq_ignore_ascii_case(b"GET") => get(args, db),
-        c if c.eq_ignore_ascii_case(b"ECHO") => echo(args),
-        c if c.eq_ignore_ascii_case(b"PING") => ping(args),
-        _ => Err(CommandError::UnsupportedCommand),
-    }?;
+    let reply = apply_command(&name, args, state, db)?;
 
     if is_write {
         db.write_to_aof(&raw).map_err(|error| {
@@ -247,6 +231,44 @@ fn dispatch_command(
     }
 
     Ok(reply)
+}
+
+// Replay only the writes we log. Running the full dispatcher here would
+// send old commands to replicas and advance the replication offset.
+pub(super) fn replay_write(frame: Frame, state: &ServerState) -> Result<(), CommandError> {
+    let command = parse_command(frame)?;
+    if !command.is_write() {
+        return Err(CommandError::UnsupportedCommand);
+    }
+
+    let mut db = state.db.lock().unwrap();
+    apply_command(&command.name, command.args, state, &mut db)?;
+    Ok(())
+}
+
+fn apply_command(
+    name: &[u8],
+    args: CommandArgs,
+    state: &ServerState,
+    db: &mut Database,
+) -> Result<RespValue, CommandError> {
+    match name {
+        c if c.eq_ignore_ascii_case(b"CONFIG") => config(args, &state.config),
+        c if c.eq_ignore_ascii_case(b"INFO") => info(args, state),
+        c if c.eq_ignore_ascii_case(b"UNWATCH") => unwatch_in_transaction(args),
+        c if c.eq_ignore_ascii_case(b"INCR") => incr(args, db),
+        c if c.eq_ignore_ascii_case(b"BLPOP") => blpop_nowait(args, db),
+        c if c.eq_ignore_ascii_case(b"LPOP") => lpop(args, db),
+        c if c.eq_ignore_ascii_case(b"LLEN") => llen(args, db),
+        c if c.eq_ignore_ascii_case(b"LPUSH") => push_list(args, db, ListEnd::Front),
+        c if c.eq_ignore_ascii_case(b"LRANGE") => lrange(args, db),
+        c if c.eq_ignore_ascii_case(b"RPUSH") => push_list(args, db, ListEnd::Back),
+        c if c.eq_ignore_ascii_case(b"SET") => set(args, db),
+        c if c.eq_ignore_ascii_case(b"GET") => get(args, db),
+        c if c.eq_ignore_ascii_case(b"ECHO") => echo(args),
+        c if c.eq_ignore_ascii_case(b"PING") => ping(args),
+        _ => Err(CommandError::UnsupportedCommand),
+    }
 }
 
 fn config(mut args: CommandArgs, config: &Config) -> Result<RespValue, CommandError> {
@@ -905,6 +927,77 @@ mod tests {
             CommandResponse::Reply(reply) | CommandResponse::ReplicationAck(reply) => Ok(reply),
             CommandResponse::FullResync(_) => panic!("expected a regular command reply"),
         }
+    }
+
+    fn aof_state(test: &str) -> ServerState {
+        let mut state = test_server_state();
+        state.config.appendonly = true;
+        state.config.dir =
+            std::env::temp_dir().join(format!("my-redis-{test}-{}", std::process::id()));
+        std::fs::create_dir(&state.config.dir).unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn aof_replays_binary_writes_without_logging_or_replicating_them_again() {
+        let state = aof_state("restart");
+        let root = state.config.dir.clone();
+        let dir = root.join("appendonlydir");
+        let file = crate::aof::open_aof(&state).unwrap();
+        state.db.lock().unwrap().attach_aof(file);
+
+        let value = b"\xff\0\r\n";
+        run(&state, &[b"SET", b"key", value]).await.unwrap();
+        run(&state, &[b"INCR", b"count"]).await.unwrap();
+        let path = dir.join("appendonly.aof.1.incr.aof");
+        let before = std::fs::read(&path).unwrap();
+
+        run(&state, &[b"GET", b"key"]).await.unwrap();
+        assert_eq!(
+            run(&state, &[b"INCR", b"key"]).await,
+            Err(CommandError::Database(DatabaseError::InvalidInteger))
+        );
+        drop(state);
+
+        let mut restarted = test_server_state();
+        restarted.config.dir = root.clone();
+        restarted.config.appendonly = true;
+        let file = crate::aof::open_aof(&restarted).unwrap();
+        restarted.db.lock().unwrap().attach_aof(file);
+
+        assert_eq!(
+            run(&restarted, &[b"GET", b"key"]).await.unwrap(),
+            bulk(value)
+        );
+        assert_eq!(
+            run(&restarted, &[b"GET", b"count"]).await.unwrap(),
+            bulk(b"1")
+        );
+        assert_eq!(restarted.replication.lock().unwrap().offset, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        run(&restarted, &[b"INCR", b"count"]).await.unwrap();
+        assert!(std::fs::read(&path).unwrap().len() > before.len());
+        drop(restarted);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn aof_rejects_an_incomplete_command_without_changing_the_file() {
+        let state = aof_state("truncated");
+        drop(crate::aof::open_aof(&state).unwrap());
+        let path = state
+            .config
+            .dir
+            .join("appendonlydir/appendonly.aof.1.incr.aof");
+        let incomplete = b"*2\r\n$4\r\nINCR\r\n$3\r\nkey\r";
+        std::fs::write(&path, incomplete).unwrap();
+        let error = crate::aof::open_aof(&state).unwrap_err();
+        assert_eq!(
+            error.root_cause().to_string(),
+            "incomplete command at the end of the AOF"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), incomplete);
+        std::fs::remove_dir_all(&state.config.dir).unwrap();
     }
 
     async fn queue_transaction(state: &ServerState, commands: &[&[&[u8]]]) -> ClientState {

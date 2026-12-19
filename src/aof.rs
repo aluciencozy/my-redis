@@ -1,86 +1,128 @@
 use std::{
-    fs::{self, File, OpenOptions, exists},
-    io::Read,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read},
+    path::Path,
 };
 
-use anyhow::bail;
-use bytes::BytesMut;
+use anyhow::{Context, bail};
+use bytes::Bytes;
 
 use crate::{
-    ClientState, ServerState,
-    commands::command_reply,
+    Config, ServerState,
+    commands::replay_write,
     resp::{Frame, parse_resp},
 };
 
-pub(super) async fn open_aof(state: &ServerState) -> anyhow::Result<File> {
+pub(super) fn open_aof(state: &ServerState) -> anyhow::Result<File> {
     let config = &state.config;
-    let path = config.dir.join(&config.appenddirname);
-    fs::create_dir_all(&path)?;
+    let dir = config.dir.join(&config.appenddirname);
+    fs::create_dir_all(&dir)?;
 
-    let mut open_options = OpenOptions::new();
+    let mut manifest_name = config.appendfilename.clone();
+    manifest_name.push(".manifest");
+    let manifest = dir.join(manifest_name);
 
-    let mut manifest_filename = config.appendfilename.clone();
-    manifest_filename.push(".manifest");
-
-    if exists(path.join(&manifest_filename))? {
-        let mut manifest_file = open_options
-            .read(true)
-            .open(path.join(&manifest_filename))?;
-
-        let mut manifest_contents = String::new();
-        manifest_file.read_to_string(&mut manifest_contents)?;
-
-        for line in manifest_contents.lines().rev() {
-            let words = line.split_ascii_whitespace().rev();
-
-            for (i, word) in words.enumerate() {
-                if i == 0 && word != "i" {
-                    break;
-                }
-
-                if i == 4 {
-                    let mut aof_file =
-                        open_options.read(true).append(true).open(path.join(word))?;
-
-                    replay_aof_file(&mut aof_file, state).await?;
-
-                    return Ok(aof_file);
-                }
-            }
+    let contents = match fs::read_to_string(&manifest) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return create_aof(config, &dir, &manifest);
         }
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", manifest.display()));
+        }
+    };
 
-        bail!("expected type i file to be present");
-    } else {
-        let mut aof_filename = config.appendfilename.clone();
-        aof_filename.push(".1.incr.aof");
+    let filename = incremental_filename(&contents)?;
+    let path = dir.join(filename);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
 
-        let aof_file = open_options
-            .create(true)
-            .append(true)
-            .open(path.join(&aof_filename))?;
+    replay_aof_file(&mut file, state)
+        .with_context(|| format!("cannot replay {}", path.display()))?;
 
-        let contents = format!("file {} seq 1 type i\n", aof_filename.to_string_lossy());
-        fs::write(path.join(manifest_filename), contents)?;
-
-        Ok(aof_file)
-    }
+    Ok(file)
 }
 
-async fn replay_aof_file(aof_file: &mut File, state: &ServerState) -> anyhow::Result<()> {
-    let mut client = ClientState::new();
+fn create_aof(config: &Config, dir: &Path, manifest: &Path) -> anyhow::Result<File> {
+    let mut filename = config.appendfilename.clone();
+    filename.push(".1.incr.aof");
 
+    let filename = filename
+        .to_str()
+        .context("AOF filename must be valid UTF-8")?;
+
+    if filename.contains(['\r', '\n']) {
+        bail!("AOF filename cannot contain a newline");
+    }
+
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(filename))?;
+
+    fs::write(manifest, format!("file {filename} seq 1 type i\n"))?;
+
+    Ok(file)
+}
+
+fn incremental_filename(manifest: &str) -> anyhow::Result<&str> {
+    // The last incremental entry is the file we append to.
+    for line in manifest.lines().rev() {
+        let Some(entry) = line.strip_suffix(" type i") else {
+            continue;
+        };
+        let (filename, sequence) = entry
+            .strip_prefix("file ")
+            .and_then(|entry| entry.rsplit_once(" seq "))
+            .context("invalid incremental AOF entry")?;
+
+        sequence
+            .parse::<u64>()
+            .context("invalid AOF sequence number")?;
+
+        if filename.is_empty() {
+            bail!("missing AOF filename");
+        }
+
+        return Ok(filename);
+    }
+
+    bail!("no incremental file in AOF manifest")
+}
+
+fn replay_aof_file(file: &mut File, state: &ServerState) -> anyhow::Result<()> {
     let mut contents = Vec::new();
-    aof_file.read_to_end(&mut contents)?;
-    let mut contents = BytesMut::from(&contents[..]);
+    file.read_to_end(&mut contents)?;
+    let mut contents = Bytes::from(contents);
 
-    parse_resp(&contents, 0)?;
+    while !contents.is_empty() {
+        let Some((value, next_pos)) = parse_resp(&contents, 0)? else {
+            bail!("incomplete command at the end of the AOF");
+        };
 
-    while let Some((value, next_pos)) = parse_resp(&contents, 0)? {
-        let raw = contents.split_to(next_pos).freeze();
-        let frame = Frame { value, raw };
-
-        command_reply(frame, state, &mut client).await?;
+        let raw = contents.split_to(next_pos);
+        replay_write(Frame { value, raw }, state)?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_selects_the_last_incremental_file() {
+        let manifest = "file first seq 1 type i\nfile second seq 2 type i\nfile old seq 3 type h\n";
+        assert_eq!(incremental_filename(manifest).unwrap(), "second");
+    }
+
+    #[test]
+    fn manifest_requires_a_valid_incremental_entry() {
+        assert!(incremental_filename("file base seq 1 type b").is_err());
+        assert!(incremental_filename("file broken seq x type i").is_err());
+    }
 }
