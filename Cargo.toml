@@ -1,14 +1,16 @@
 [package]
-name = "codecrafters-redis"
+name = "my-redis"
 version = "0.1.0"
-authors = ["Codecrafters <hello@codecrafters.io>"]
+authors = ["aluciencozy"]
+description = "A Redis-compatible server built with Rust and Tokio"
+repository = "https://github.com/aluciencozy/my-redis"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.59"                                   # error handling
-bytes = "1.3.0"                                     # helps manage buffers
-thiserror = "1.0.32"                                # error handling
-tokio = { version = "1.23.0", features = ["full"] } # async networking
+anyhow = "1.0.59"
+bytes = "1.3.0"
+thiserror = "1.0.32"
+tokio = { version = "1.23.0", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1.23.0", features = ["test-util"] }
